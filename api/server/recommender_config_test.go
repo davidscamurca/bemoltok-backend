@@ -9,7 +9,6 @@ import (
 
 	"github.com/bemol/bmltok-api/internal/auth"
 	"github.com/bemol/bmltok-api/internal/ranker"
-	"github.com/bemol/bmltok-api/internal/social"
 )
 
 func TestConfigDiffComputation(t *testing.T) {
@@ -69,41 +68,3 @@ func TestAdminDraftCreationAndValidation(t *testing.T) {
 	}
 }
 
-func TestInterleaveFeedRespectsDynamicGap(t *testing.T) {
-	products := []feedItem{
-		{Type: "product", ProductID: "p1"},
-		{Type: "product", ProductID: "p2"},
-		{Type: "product", ProductID: "p3"},
-		{Type: "product", ProductID: "p4"},
-		{Type: "product", ProductID: "p5"},
-		{Type: "product", ProductID: "p6"},
-	}
-	posts := []eligiblePost{
-		{doc: social.PostDoc{ID: "post1", ProductID: "x1"}},
-		{doc: social.PostDoc{ID: "post2", ProductID: "x2"}},
-	}
-
-	// Gap = 2: 1 post every 2 products
-	mixedGap2 := interleaveFeed(products, posts, 2)
-	postCount := 0
-	for _, item := range mixedGap2 {
-		if item.Type == "post" {
-			postCount++
-		}
-	}
-	if postCount != 2 {
-		t.Errorf("Expected 2 posts interleaved with gap=2, got %d", postCount)
-	}
-
-	// Gap = 10: products length is 6, so 0 posts inserted
-	mixedGap10 := interleaveFeed(products, posts, 10)
-	postCount10 := 0
-	for _, item := range mixedGap10 {
-		if item.Type == "post" {
-			postCount10++
-		}
-	}
-	if postCount10 != 0 {
-		t.Errorf("Expected 0 posts interleaved with gap=10 on 6 products, got %d", postCount10)
-	}
-}

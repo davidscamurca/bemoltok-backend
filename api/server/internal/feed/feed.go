@@ -1,4 +1,4 @@
-package main
+package feed
 
 import (
 	"context"
@@ -10,13 +10,46 @@ import (
 	"strings"
 	"time"
 
-
 	"github.com/bemol/bmltok-api/internal/auth"
 	"github.com/bemol/bmltok-api/internal/catalog"
+	"github.com/bemol/bmltok-api/internal/httpx"
 	"github.com/bemol/bmltok-api/internal/profile"
-	"github.com/bemol/bmltok-api/internal/social"
 	"github.com/bemol/bmltok-api/internal/ranker"
+	"github.com/bemol/bmltok-api/internal/social"
 )
+
+// Handler serves GET /feed in both V1 (cursor) and V2 (micro-window + exclude) modes.
+type Handler struct {
+	ranker          *ranker.Engine
+	cfgStore        *ranker.ConfigStore
+	social          *social.Service
+	accounts        *profile.AccountStore
+	indexStore      *catalog.IndexStore
+	vtex            *catalog.VTEXClient
+	filterVTEXStock bool
+}
+
+// NewHandler constructs a feed Handler.
+func NewHandler(
+	rankerEng *ranker.Engine,
+	cfgStore *ranker.ConfigStore,
+	socialSvc *social.Service,
+	accounts *profile.AccountStore,
+	indexStore *catalog.IndexStore,
+	vtex *catalog.VTEXClient,
+	filterVTEXStock bool,
+) *Handler {
+	return &Handler{
+		ranker:          rankerEng,
+		cfgStore:        cfgStore,
+		social:          socialSvc,
+		accounts:        accounts,
+		indexStore:      indexStore,
+		vtex:            vtex,
+		filterVTEXStock: filterVTEXStock,
+	}
+}
+
 
 const (
 	feedDefaultLimit   = 40
@@ -25,7 +58,7 @@ const (
 	feedMaxPostsScan   = 200
 )
 
-type feedProductSnapshot struct {
+type FeedProductSnapshot struct {
 	Name      string   `json:"name"`
 	ImageURL  string   `json:"image_url,omitempty"`
 	Price     *float64 `json:"price,omitempty"`
@@ -33,7 +66,7 @@ type feedProductSnapshot struct {
 	DetailURL string   `json:"detail_url,omitempty"`
 }
 
-type feedItem struct {
+type FeedItem struct {
 	Type string `json:"type"` // "product" | "post"
 
 	ProductID   string   `json:"product_id,omitempty"`
@@ -56,15 +89,15 @@ type feedItem struct {
 	PublishedAt *time.Time `json:"published_at,omitempty"`
 	Eligibility string     `json:"eligibility,omitempty"`
 
-	ProductSnapshot feedProductSnapshot `json:"product_snapshot,omitempty"`
+	ProductSnapshot FeedProductSnapshot `json:"product_snapshot,omitempty"`
 }
 
-type feedResponse struct {
+type FeedResponse struct {
 	ClientID   string     `json:"client_id"`
 	Cursor     int        `json:"cursor"`
 	NextCursor int        `json:"next_cursor"`
 	HasMore    bool       `json:"has_more"`
-	Items      []feedItem `json:"items"`
+	Items      []FeedItem `json:"items"`
 }
 
 type eligiblePost struct {
@@ -72,37 +105,37 @@ type eligiblePost struct {
 	mediaURLs   []string
 	eligibility string
 	authorLabel string
-	snapshot    feedProductSnapshot
+	snapshot    FeedProductSnapshot
 }
 
 // GET /feed?cursor=0&limit=40
-func (srv *Server) handleFeed(w http.ResponseWriter, r *http.Request) {
+func (h *Handler) HandleFeed(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
-		writeJSON(w, 405, map[string]string{"error": "method not allowed"})
+		httpx.WriteJSON(w, 405, map[string]string{"error": "method not allowed"})
 		return
 	}
 	uid, ok := auth.UIDFromContext(r.Context())
 	if !ok {
-		writeJSON(w, 401, map[string]string{"error": "authentication required"})
+		httpx.WriteJSON(w, 401, map[string]string{"error": "authentication required"})
 		return
 	}
 
 	versionParam := strings.TrimSpace(r.URL.Query().Get("version"))
-	engineVer := srv.configStore().GetActive().Recommendation.EngineVersion
+	engineVer := h.cfgStore.GetActive().Recommendation.EngineVersion
 	useV2 := versionParam == "2" || (versionParam != "1" && engineVer == "v2")
 
 	if useV2 {
-		srv.handleFeedV2(w, r, uid)
+		h.handleFeedV2(w, r, uid)
 		return
 	}
 
-	clientID, err := srv.accountStore().ResolveClientID(r.Context(), uid)
+	clientID, err := h.accounts.ResolveClientID(r.Context(), uid)
 	if err != nil {
 		if err == profile.ErrNoClientLink {
-			writeJSON(w, 409, map[string]string{"error": "no ID_CLIENTE linked; call POST /me/client-id first"})
+			httpx.WriteJSON(w, 409, map[string]string{"error": "no ID_CLIENTE linked; call POST /me/client-id first"})
 			return
 		}
-		writeJSON(w, 500, map[string]string{"error": err.Error()})
+		httpx.WriteJSON(w, 500, map[string]string{"error": err.Error()})
 		return
 	}
 
@@ -123,9 +156,9 @@ func (srv *Server) handleFeed(w http.ResponseWriter, r *http.Request) {
 	if productK > ranker.MaxK {
 		productK = ranker.MaxK
 	}
-	recs, err := srv.rankerEngine().Recommend(clientID, productK)
+	recs, err := h.ranker.Recommend(clientID, productK)
 	if err != nil {
-		writeJSON(w, 404, map[string]string{"error": err.Error()})
+		httpx.WriteJSON(w, 404, map[string]string{"error": err.Error()})
 		return
 	}
 
@@ -133,43 +166,43 @@ func (srv *Server) handleFeed(w http.ResponseWriter, r *http.Request) {
 	for _, rec := range recs {
 		poolSet[rec.ProductID] = struct{}{}
 	}
-	similarSet := srv.similarToPool(poolSet, feedPoolSimilarK)
+	similarSet := h.similarToPool(poolSet, feedPoolSimilarK)
 
-	eligible, err := srv.loadEligiblePosts(r.Context(), poolSet, similarSet)
+	eligible, err := h.loadEligiblePosts(r.Context(), poolSet, similarSet)
 	if err != nil {
 		log.Printf("feed: load posts: %v", err)
-		writeJSON(w, 500, map[string]string{"error": "could not build feed"})
+		httpx.WriteJSON(w, 500, map[string]string{"error": "could not build feed"})
 		return
 	}
 
-	products := make([]feedItem, 0, len(recs))
+	products := make([]FeedItem, 0, len(recs))
 	var availMap map[string]catalog.SKUAvailability
-	if srv.vtex != nil && srv.filterVtexStock {
+	if h.vtex != nil && h.filterVTEXStock {
 		refIDs := make([]string, 0, len(recs))
 		for _, rec := range recs {
 			refIDs = append(refIDs, rec.ProductID)
 		}
-		availMap = srv.vtex.ResolveAvailabilityBatch(refIDs)
+		availMap = h.vtex.ResolveAvailabilityBatch(refIDs)
 	}
 
 	for _, rec := range recs {
-		var snap feedProductSnapshot
+		var snap FeedProductSnapshot
 		pricePtr := rec.Price
 		if availMap != nil {
 			avail, ok := availMap[rec.ProductID]
 			if !ok || !avail.InStock || avail.Price <= 0 || avail.ImageURL == "" {
 				continue
 			}
-			snap = srv.productSnapshotWithAvail(rec.ProductID, rec.Name, rec.Price, &avail)
+			snap = h.productSnapshotWithAvail(rec.ProductID, rec.Name, rec.Price, &avail)
 			p := avail.Price
 			pricePtr = &p
 		} else {
-			snap = srv.productSnapshot(rec.ProductID, rec.Name, rec.Price)
+			snap = h.productSnapshot(rec.ProductID, rec.Name, rec.Price)
 		}
 		if !productSnapshotUsable(snap) {
 			continue
 		}
-		products = append(products, feedItem{
+		products = append(products, FeedItem{
 			Type:            "product",
 			ProductID:       rec.ProductID,
 			Rank:            rec.Rank,
@@ -183,16 +216,16 @@ func (srv *Server) handleFeed(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	gap := srv.configStore().GetActive().Feed.PostGap
+	gap := h.cfgStore.GetActive().Feed.PostGap
 	if gap < 1 {
 		gap = feedDefaultPostGap
 	}
 	mixed := interleaveFeed(products, eligible, gap)
 	total := len(mixed)
 	if cursor >= total {
-		writeJSON(w, 200, feedResponse{
+		httpx.WriteJSON(w, 200, FeedResponse{
 			ClientID: clientID, Cursor: cursor, NextCursor: cursor,
-			HasMore: false, Items: []feedItem{},
+			HasMore: false, Items: []FeedItem{},
 		})
 		return
 	}
@@ -200,14 +233,14 @@ func (srv *Server) handleFeed(w http.ResponseWriter, r *http.Request) {
 	if end > total {
 		end = total
 	}
-	writeJSON(w, 200, feedResponse{
+	httpx.WriteJSON(w, 200, FeedResponse{
 		ClientID: clientID, Cursor: cursor, NextCursor: end,
 		HasMore: end < total, Items: mixed[cursor:end],
 	})
 }
 
-func (srv *Server) handleFeedV2(w http.ResponseWriter, r *http.Request, uid string) {
-	clientID, err := srv.accountStore().ResolveClientID(r.Context(), uid)
+func (h *Handler) handleFeedV2(w http.ResponseWriter, r *http.Request, uid string) {
+	clientID, err := h.accounts.ResolveClientID(r.Context(), uid)
 	if err != nil {
 		// In v2, missing ID_CLIENTE is gracefully handled via cold-start profile.
 		clientID = ""
@@ -229,13 +262,13 @@ func (srv *Server) handleFeedV2(w http.ResponseWriter, r *http.Request, uid stri
 		}
 	}
 
-	ranked, err := srv.rankerEngine().RecommendV2(r.Context(), uid, clientID, ranker.RankOptions{
+	ranked, err := h.ranker.RecommendV2(r.Context(), uid, clientID, ranker.RankOptions{
 		Limit:      limit,
 		ExcludeIDs: excludeSet,
 		Now:        time.Now().UTC(),
 	})
 	if err != nil {
-		writeJSON(w, 500, map[string]string{"error": err.Error()})
+		httpx.WriteJSON(w, 500, map[string]string{"error": err.Error()})
 		return
 	}
 
@@ -245,38 +278,38 @@ func (srv *Server) handleFeedV2(w http.ResponseWriter, r *http.Request, uid stri
 		poolSet[rec.ProductID] = struct{}{}
 		refIDs = append(refIDs, rec.ProductID)
 	}
-	similarSet := srv.similarToPool(poolSet, feedPoolSimilarK)
+	similarSet := h.similarToPool(poolSet, feedPoolSimilarK)
 
-	eligible, err := srv.loadEligiblePosts(r.Context(), poolSet, similarSet)
+	eligible, err := h.loadEligiblePosts(r.Context(), poolSet, similarSet)
 	if err != nil {
 		log.Printf("feed v2: load posts: %v", err)
 		eligible = nil
 	}
 
 	var availMap map[string]catalog.SKUAvailability
-	if srv.vtex != nil && srv.filterVtexStock && len(refIDs) > 0 {
-		availMap = srv.vtex.ResolveAvailabilityBatch(refIDs)
+	if h.vtex != nil && h.filterVTEXStock && len(refIDs) > 0 {
+		availMap = h.vtex.ResolveAvailabilityBatch(refIDs)
 	}
 
-	products := make([]feedItem, 0, len(ranked))
+	products := make([]FeedItem, 0, len(ranked))
 	for _, rec := range ranked {
-		var snap feedProductSnapshot
+		var snap FeedProductSnapshot
 		pricePtr := rec.Price
 		if availMap != nil {
 			avail, ok := availMap[rec.ProductID]
 			if !ok || !avail.InStock || avail.Price <= 0 || avail.ImageURL == "" {
 				continue
 			}
-			snap = srv.productSnapshotWithAvail(rec.ProductID, rec.Name, rec.Price, &avail)
+			snap = h.productSnapshotWithAvail(rec.ProductID, rec.Name, rec.Price, &avail)
 			p := avail.Price
 			pricePtr = &p
 		} else {
-			snap = srv.productSnapshot(rec.ProductID, rec.Name, rec.Price)
+			snap = h.productSnapshot(rec.ProductID, rec.Name, rec.Price)
 		}
 		if !productSnapshotUsable(snap) {
 			continue
 		}
-		products = append(products, feedItem{
+		products = append(products, FeedItem{
 			Type:            "product",
 			ProductID:       rec.ProductID,
 			Rank:            rec.Rank,
@@ -292,7 +325,7 @@ func (srv *Server) handleFeedV2(w http.ResponseWriter, r *http.Request, uid stri
 		})
 	}
 
-	gap := srv.configStore().GetActive().Feed.PostGap
+	gap := h.cfgStore.GetActive().Feed.PostGap
 	if gap < 1 {
 		gap = feedDefaultPostGap
 	}
@@ -301,7 +334,7 @@ func (srv *Server) handleFeedV2(w http.ResponseWriter, r *http.Request, uid stri
 		mixed = mixed[:limit]
 	}
 
-	writeJSON(w, 200, feedResponse{
+	httpx.WriteJSON(w, 200, FeedResponse{
 		ClientID:   clientID,
 		Cursor:     0,
 		NextCursor: len(mixed),
@@ -310,14 +343,14 @@ func (srv *Server) handleFeedV2(w http.ResponseWriter, r *http.Request, uid stri
 	})
 }
 
-func (srv *Server) similarToPool(pool map[string]struct{}, k int) map[string]struct{} {
+func (h *Handler) similarToPool(pool map[string]struct{}, k int) map[string]struct{} {
 	out := make(map[string]struct{})
 	n := 0
 	for pid := range pool {
 		if n >= 8 {
 			break
 		}
-		sims, err := srv.rankerEngine().Similar(pid, k)
+		sims, err := h.ranker.Similar(pid, k)
 		if err != nil {
 			continue
 		}
@@ -332,14 +365,14 @@ func (srv *Server) similarToPool(pool map[string]struct{}, k int) map[string]str
 	return out
 }
 
-func (srv *Server) productSnapshot(productID, name string, price *float64) feedProductSnapshot {
-	return srv.productSnapshotWithAvail(productID, name, price, nil)
+func (h *Handler) productSnapshot(productID, name string, price *float64) FeedProductSnapshot {
+	return h.productSnapshotWithAvail(productID, name, price, nil)
 }
 
-func (srv *Server) productSnapshotWithAvail(productID, name string, price *float64, avail *catalog.SKUAvailability) feedProductSnapshot {
+func (h *Handler) productSnapshotWithAvail(productID, name string, price *float64, avail *catalog.SKUAvailability) FeedProductSnapshot {
 	var meta catalog.ProductMeta
 	var ok bool
-	if idx := srv.getIndex(); idx != nil {
+	if idx := h.indexStore.Get(); idx != nil {
 		meta, ok = idx.Meta[productID]
 	}
 	displayName := name
@@ -354,7 +387,7 @@ func (srv *Server) productSnapshotWithAvail(productID, name string, price *float
 		p = price
 	}
 	detail := fmt.Sprintf("https://www.bemol.com.br/%s/p", strings.Trim(productID, "/"))
-	snap := feedProductSnapshot{
+	snap := FeedProductSnapshot{
 		Name: displayName, Price: p, DetailURL: detail,
 	}
 	if avail != nil {
@@ -377,20 +410,20 @@ func (srv *Server) productSnapshotWithAvail(productID, name string, price *float
 		}
 		return snap
 	}
-	if srv.vtex != nil {
-		if img := srv.vtex.SKUImageURL(productID); img != "" {
+	if h.vtex != nil {
+		if img := h.vtex.SKUImageURL(productID); img != "" {
 			snap.ImageURL = img
 		}
 	}
 	return snap
 }
 
-func productSnapshotUsable(s feedProductSnapshot) bool {
+func productSnapshotUsable(s FeedProductSnapshot) bool {
 	return s.Name != "" && s.Price != nil && *s.Price > 0
 }
 
-func (srv *Server) loadEligiblePosts(ctx context.Context, pool, similar map[string]struct{}) ([]eligiblePost, error) {
-	socSvc := srv.socialService()
+func (h *Handler) loadEligiblePosts(ctx context.Context, pool, similar map[string]struct{}) ([]eligiblePost, error) {
+	socSvc := h.social
 	if !socSvc.UGCEnabled() {
 		return nil, nil
 	}
@@ -398,9 +431,9 @@ func (srv *Server) loadEligiblePosts(ctx context.Context, pool, similar map[stri
 	if err != nil {
 		return nil, err
 	}
-	authorLabels := srv.loadAuthorLabelsFromPosts(ctx, posts)
+	authorLabels := h.loadAuthorLabelsFromPosts(ctx, posts)
 	var postAvail map[string]catalog.SKUAvailability
-	if srv.vtex != nil && srv.filterVtexStock {
+	if h.vtex != nil && h.filterVTEXStock {
 		var postRefIDs []string
 		for _, p := range posts {
 			if _, ok := pool[p.ProductID]; ok || p.IsMock {
@@ -410,7 +443,7 @@ func (srv *Server) loadEligiblePosts(ctx context.Context, pool, similar map[stri
 			}
 		}
 		if len(postRefIDs) > 0 {
-			postAvail = srv.vtex.ResolveAvailabilityBatch(postRefIDs)
+			postAvail = h.vtex.ResolveAvailabilityBatch(postRefIDs)
 		}
 	}
 
@@ -426,15 +459,15 @@ func (srv *Server) loadEligiblePosts(ctx context.Context, pool, similar map[stri
 		} else {
 			continue
 		}
-		var snap feedProductSnapshot
+		var snap FeedProductSnapshot
 		if postAvail != nil {
 			avail, ok := postAvail[p.ProductID]
 			if !ok || !avail.InStock || avail.Price <= 0 {
 				continue
 			}
-			snap = srv.productSnapshotWithAvail(p.ProductID, "", nil, &avail)
+			snap = h.productSnapshotWithAvail(p.ProductID, "", nil, &avail)
 		} else {
-			snap = srv.productSnapshot(p.ProductID, "", nil)
+			snap = h.productSnapshot(p.ProductID, "", nil)
 		}
 		if !productSnapshotUsable(snap) {
 			continue
@@ -488,9 +521,9 @@ func sortEligiblePosts(out []eligiblePost) {
 	})
 }
 
-func (srv *Server) loadAuthorLabelsFromPosts(ctx context.Context, posts []social.PostDoc) map[string]string {
+func (h *Handler) loadAuthorLabelsFromPosts(ctx context.Context, posts []social.PostDoc) map[string]string {
 	out := make(map[string]string)
-	acc := srv.accountStore()
+	acc := h.accounts
 	seen := make(map[string]struct{})
 	for _, p := range posts {
 		if p.UID == "" || p.AuthorLabel != "" {
@@ -508,55 +541,3 @@ func (srv *Server) loadAuthorLabelsFromPosts(ctx context.Context, posts []social
 	return out
 }
 
-func interleaveFeed(products []feedItem, posts []eligiblePost, gap int) []feedItem {
-	if gap < 1 {
-		gap = feedDefaultPostGap
-	}
-	if len(products) == 0 {
-		return nil
-	}
-	postIdx := 0
-	out := make([]feedItem, 0, len(products)+len(posts))
-	productsSincePost := 0
-	var lastAuthor, lastPostProduct string
-
-	for _, prod := range products {
-		out = append(out, prod)
-		productsSincePost++
-		if postIdx >= len(posts) || productsSincePost < gap {
-			continue
-		}
-		pick := -1
-		for i := postIdx; i < len(posts); i++ {
-			c := posts[i]
-			if lastAuthor != "" && c.doc.UID == lastAuthor {
-				continue
-			}
-			if lastPostProduct != "" && c.doc.ProductID == lastPostProduct {
-				continue
-			}
-			pick = i
-			break
-		}
-		if pick < 0 {
-			pick = postIdx
-		}
-		if pick >= len(posts) {
-			continue
-		}
-		chosen := posts[pick]
-		posts[pick], posts[postIdx] = posts[postIdx], posts[pick]
-		out = append(out, feedItem{
-			Type: "post", PostID: chosen.doc.ID, AuthorUID: chosen.doc.UID,
-			AuthorLabel: chosen.authorLabel, ProductID: chosen.doc.ProductID,
-			Caption: chosen.doc.Caption, PostType: chosen.doc.Type,
-			MediaURLs: chosen.mediaURLs, PublishedAt: chosen.doc.PublishedAt,
-			Eligibility: chosen.eligibility, ProductSnapshot: chosen.snapshot,
-		})
-		lastAuthor = chosen.doc.UID
-		lastPostProduct = chosen.doc.ProductID
-		postIdx++
-		productsSincePost = 0
-	}
-	return out
-}

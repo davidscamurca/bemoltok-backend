@@ -23,6 +23,7 @@ import (
 	"github.com/bemol/bmltok-api/internal/social"
 	"github.com/bemol/bmltok-api/internal/events"
 	"github.com/bemol/bmltok-api/internal/ranker"
+	"github.com/bemol/bmltok-api/internal/feed"
 )
 
 // ── Constants ─────────────────────────────────────────────────────────────────
@@ -471,7 +472,8 @@ func (srv *Server) routes() *http.ServeMux {
 
 	// Identity-aware routes. authSvc.Middleware verifies a Bearer token when present
 	// and, while authRequired=false, lets legacy (X-User-Id / path) requests pass.
-	mux.HandleFunc("/feed", authSvc.Middleware(srv.handleFeed))
+	feedHandler := feed.NewHandler(rankerEng, cfgStore, srv.socialService(), srv.accountStore(), srv.indexStore, srv.vtex, srv.filterVtexStock)
+	mux.HandleFunc("/feed", authSvc.Middleware(feedHandler.HandleFeed))
 	mux.HandleFunc("/recommend/", authSvc.Middleware(rankerEng.HandleRecommend)) // legacy /recommend/{id}
 	mux.HandleFunc("/recommend", authSvc.Middleware(rankerEng.HandleRecommend))  // new token flow
 	mux.HandleFunc("/events", authSvc.Middleware(evSvc.HandleEvents))
