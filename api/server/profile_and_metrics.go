@@ -162,7 +162,7 @@ func (srv *Server) handleAvatarUploadURL(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, 401, map[string]string{"error": "authentication required"})
 		return
 	}
-	if srv.ugc == nil {
+	if srv.media == nil {
 		writeJSON(w, 503, map[string]string{"error": "media storage not configured"})
 		return
 	}
@@ -185,7 +185,7 @@ func (srv *Server) handleAvatarUploadURL(w http.ResponseWriter, r *http.Request)
 	}
 
 	object := fmt.Sprintf("avatars/%s/%s.%s", uid, uuid.NewString(), ext)
-	putURL, err := srv.ugc.signedPutURL(object, ct)
+	putURL, err := srv.media.SignedPutURL(object, ct)
 	if err != nil {
 		log.Printf("avatar: sign put url failed: %v", err)
 		writeJSON(w, 500, map[string]string{"error": "could not create avatar upload url"})

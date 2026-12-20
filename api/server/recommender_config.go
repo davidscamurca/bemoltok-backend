@@ -18,6 +18,8 @@ import (
 	"google.golang.org/api/iterator"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
+	"github.com/bemol/bmltok-api/internal/httpx"
 )
 
 // ── Firestore Collections ─────────────────────────────────────────────────────
@@ -486,9 +488,7 @@ func (srv *Server) isAdmin(ctx context.Context, uid, email string) bool {
 
 // applyCORSHeaders sets headers so the Admin Web Panel (Vite/React) can interact cleanly.
 func applyCORSHeaders(w http.ResponseWriter) {
-	w.Header().Set("Access-Control-Allow-Origin", "*")
-	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-	w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Admin-Token, X-User-Id")
+	httpx.ApplyCORSHeaders(w)
 }
 
 // requireAdmin middleware verifies authentication and checks explicit admin privileges.

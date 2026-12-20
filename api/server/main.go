@@ -21,6 +21,9 @@ import (
 	"syscall"
 	"time"
 	"unsafe"
+
+	"github.com/bemol/bmltok-api/internal/httpx"
+	"github.com/bemol/bmltok-api/internal/media"
 )
 
 // ── Constants ─────────────────────────────────────────────────────────────────
@@ -33,7 +36,7 @@ const (
 	defaultK         = 10
 	maxK             = 200
 
-	maxRequestBody    = 1 << 20 // 1 MiB cap on any request body
+	maxRequestBody    = httpx.MaxRequestBody // 1 MiB cap on any request body
 	maxEventsPerBatch = 500     // max events accepted in a single POST /events
 )
 
@@ -181,6 +184,9 @@ type Server struct {
 	// sendLink powers POST /auth/send-link (magic link via SendGrid). nil when
 	// SENDGRID_API_KEY is unset, which disables the endpoint.
 	sendLink *sendLinkService
+
+	// media signs GCS V4 URLs for both avatars and UGC posts.
+	media *media.Store
 
 	// ugc powers the /posts endpoints (user photos/video tied to a product).
 	// nil when the UGC bucket or URL signer is unavailable, which disables /posts.
@@ -745,26 +751,14 @@ func (srv *Server) Similar(productID string, k int) ([]Recommendation, error) {
 // ── HTTP helpers ──────────────────────────────────────────────────────────────
 
 func writeJSON(w http.ResponseWriter, status int, v interface{}) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	json.NewEncoder(w).Encode(v)
+	httpx.WriteJSON(w, status, v)
 }
 
 // decodeJSONBody caps the request body at maxRequestBody and decodes it into dst.
 // On failure it writes the error response (413 when the body exceeded the cap,
 // 400 otherwise) and returns false, so callers just `if !decodeJSONBody(...) { return }`.
 func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst interface{}) bool {
-	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBody)
-	if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
-		var maxErr *http.MaxBytesError
-		if errors.As(err, &maxErr) {
-			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "request body too large"})
-		} else {
-			writeJSON(w, 400, map[string]string{"error": "invalid JSON: " + err.Error()})
-		}
-		return false
-	}
-	return true
+	return httpx.DecodeJSONBody(w, r, dst)
 }
 
 // ── Handlers ──────────────────────────────────────────────────────────────────
@@ -1456,10 +1450,11 @@ func main() {
 		signerSA := os.Getenv("UGC_SIGNER_SA")
 		if signerSA == "" {
 			log.Printf("WARNING: UGC posts disabled (set UGC_SIGNER_SA to the runtime SA email)")
-		} else if ugc, uerr := newUGCService(context.Background(), fb.Firestore, bucket, signerSA); uerr != nil {
+		} else if mediaStore, uerr := media.NewStore(context.Background(), bucket, signerSA); uerr != nil {
 			log.Printf("WARNING: UGC posts disabled (%v)", uerr)
 		} else {
-			srv.ugc = ugc
+			srv.media = mediaStore
+			srv.ugc = &ugcService{fs: fb.Firestore, media: mediaStore}
 			log.Printf("UGC posts enabled (bucket=%s, signer=%s)", bucket, signerSA)
 		}
 	}

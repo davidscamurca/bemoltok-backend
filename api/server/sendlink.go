@@ -6,7 +6,6 @@ import (
 	_ "embed"
 	"encoding/json"
 	"log"
-	"net"
 	"net/http"
 	"os"
 	"strings"
@@ -14,6 +13,8 @@ import (
 	"time"
 
 	"firebase.google.com/go/v4/auth"
+
+	"github.com/bemol/bmltok-api/internal/httpx"
 )
 
 // magiclink.html is the branded email body; {{link}} is replaced with the
@@ -70,10 +71,7 @@ func newSendLinkService() *sendLinkService {
 }
 
 func envOr(key, def string) string {
-	if v := os.Getenv(key); v != "" {
-		return v
-	}
-	return def
+	return httpx.EnvOr(key, def)
 }
 
 type sendLinkRequest struct {
@@ -194,17 +192,7 @@ func (e *sendgridError) Error() string {
 
 // clientIP extracts the originating IP, honoring X-Forwarded-For set by Cloud Run.
 func clientIP(r *http.Request) string {
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		if i := strings.IndexByte(xff, ','); i > 0 {
-			return strings.TrimSpace(xff[:i])
-		}
-		return strings.TrimSpace(xff)
-	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
-	}
-	return host
+	return httpx.ClientIP(r)
 }
 
 // rateLimiter throttles by email (min interval between sends) and by IP

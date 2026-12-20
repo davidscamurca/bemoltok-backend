@@ -1,8 +1,6 @@
 package main
 
 import (
-	"context"
-	"encoding/base64"
 	"fmt"
 	"log"
 	"net/http"
@@ -12,11 +10,11 @@ import (
 	"unicode/utf8"
 
 	"cloud.google.com/go/firestore"
-	"cloud.google.com/go/storage"
 	"github.com/google/uuid"
-	iamcredentials "google.golang.org/api/iamcredentials/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
+	"github.com/bemol/bmltok-api/internal/media"
 )
 
 // ── UGC (user-generated posts) ────────────────────────────────────────────────
@@ -55,8 +53,8 @@ const (
 	// (the backend cannot cheaply probe duration); kept here for documentation.
 	maxVideoSeconds = 120
 
-	uploadURLTTL = 15 * time.Minute
-	viewURLTTL   = 60 * time.Minute
+	uploadURLTTL = media.UploadURLTTL
+	viewURLTTL   = media.ViewURLTTL
 
 	postStatusAwaiting  = "awaiting_upload"
 	postStatusPublished = "published"
@@ -83,55 +81,8 @@ var (
 // ugcService holds everything the /posts endpoints need. It is nil when the
 // UGC bucket or the URL signer could not be initialized, which disables /posts.
 type ugcService struct {
-	fs         *firestore.Client
-	bucket     *storage.BucketHandle
-	bucketName string
-	signerSA   string // SA email used as GoogleAccessID for V4 signing
-	iam        *iamcredentials.Service
-}
-
-// newUGCService wires the UGC bucket and the IAM-based URL signer. The signer
-// uses iamcredentials.SignBlob (no private key on disk), so the runtime SA needs
-// roles/iam.serviceAccountTokenCreator on itself.
-func newUGCService(ctx context.Context, fs *firestore.Client, bucketName, signerSA string) (*ugcService, error) {
-	sc, err := storage.NewClient(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("storage.NewClient: %w", err)
-	}
-	iamSvc, err := iamcredentials.NewService(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("iamcredentials.NewService: %w", err)
-	}
-	return &ugcService{
-		fs:         fs,
-		bucket:     sc.Bucket(bucketName),
-		bucketName: bucketName,
-		signerSA:   signerSA,
-		iam:        iamSvc,
-	}, nil
-}
-
-// signBytes signs with the runtime service account via the IAM Credentials API.
-func (u *ugcService) signBytes(b []byte) ([]byte, error) {
-	resp, err := u.iam.Projects.ServiceAccounts.SignBlob(
-		"projects/-/serviceAccounts/"+u.signerSA,
-		&iamcredentials.SignBlobRequest{Payload: base64.StdEncoding.EncodeToString(b)},
-	).Do()
-	if err != nil {
-		return nil, err
-	}
-	return base64.StdEncoding.DecodeString(resp.SignedBlob)
-}
-
-func (u *ugcService) signedPutURL(object, contentType string) (string, error) {
-	return u.bucket.SignedURL(object, &storage.SignedURLOptions{
-		Scheme:         storage.SigningSchemeV4,
-		Method:         http.MethodPut,
-		Expires:        time.Now().Add(uploadURLTTL),
-		ContentType:    contentType,
-		GoogleAccessID: u.signerSA,
-		SignBytes:      u.signBytes,
-	})
+	fs    *firestore.Client
+	media *media.Store
 }
 
 // resolvePostMediaURL returns direct HTTPS URLs for mock posts, and signs
@@ -140,17 +91,7 @@ func (srv *Server) resolvePostMediaURL(p PostDoc, object string) (string, error)
 	if p.IsMock && (strings.HasPrefix(object, "https://") || strings.HasPrefix(object, "http://")) {
 		return object, nil
 	}
-	return srv.ugc.signedGetURL(object)
-}
-
-func (u *ugcService) signedGetURL(object string) (string, error) {
-	return u.bucket.SignedURL(object, &storage.SignedURLOptions{
-		Scheme:         storage.SigningSchemeV4,
-		Method:         http.MethodGet,
-		Expires:        time.Now().Add(viewURLTTL),
-		GoogleAccessID: u.signerSA,
-		SignBytes:      u.signBytes,
-	})
+	return srv.ugc.media.SignedGetURL(object)
 }
 
 // ── Firestore model ───────────────────────────────────────────────────────────
@@ -349,7 +290,7 @@ func (srv *Server) createPost(w http.ResponseWriter, r *http.Request, uid string
 			return
 		}
 		object := fmt.Sprintf("posts/%s/%s/%d.%s", uid, postID, i, ext)
-		url, err := srv.ugc.signedPutURL(object, ct)
+		url, err := srv.ugc.media.SignedPutURL(object, ct)
 		if err != nil {
 			log.Printf("posts: sign put url failed: %v", err)
 			writeJSON(w, 500, map[string]string{"error": "could not create upload url"})
@@ -430,10 +371,9 @@ func (srv *Server) completePost(w http.ResponseWriter, r *http.Request, uid, pos
 		sizeCap = maxVideoBytes
 	}
 	for i := range doc.Media {
-		obj := srv.ugc.bucket.Object(doc.Media[i].Object)
-		attrs, err := obj.Attrs(ctx)
+		attrs, err := srv.ugc.media.ObjectAttrs(ctx, doc.Media[i].Object)
 		if err != nil {
-			if err == storage.ErrObjectNotExist {
+			if err == media.ErrObjectNotExist {
 				writeJSON(w, 400, map[string]string{"error": "upload incomplete: missing " + doc.Media[i].Object})
 				return
 			}
@@ -443,7 +383,7 @@ func (srv *Server) completePost(w http.ResponseWriter, r *http.Request, uid, pos
 		}
 		if attrs.Size > sizeCap {
 			// Reject and clean up the oversized object to avoid orphan storage.
-			_ = obj.Delete(ctx)
+			_ = srv.ugc.media.DeleteObject(ctx, doc.Media[i].Object)
 			writeJSON(w, 413, map[string]string{"error": fmt.Sprintf("%s exceeds the %d byte limit", doc.Media[i].Object, sizeCap)})
 			return
 		}

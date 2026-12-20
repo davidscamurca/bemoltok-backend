@@ -33,10 +33,10 @@ type UserProfile struct {
 }
 
 func (srv *Server) hydrateAvatarURL(p *UserProfile) {
-	if p == nil || p.AvatarObject == "" || srv.ugc == nil {
+	if p == nil || p.AvatarObject == "" || srv.media == nil {
 		return
 	}
-	if u, err := srv.ugc.signedGetURL(p.AvatarObject); err == nil {
+	if u, err := srv.media.SignedGetURL(p.AvatarObject); err == nil {
 		p.AvatarURL = u
 	}
 }
