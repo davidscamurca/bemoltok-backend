@@ -1478,6 +1478,32 @@ func main() {
 		}
 	}
 
+	mux := srv.routes()
+
+	httpSrv := &http.Server{
+		Addr:    ":" + port,
+		Handler: mux,
+	}
+	go func() {
+		<-bgCtx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if srv.profiles != nil {
+			n := srv.profiles.FlushDirty(shutdownCtx)
+			log.Printf("Graceful shutdown: flushed %d dirty user profiles", n)
+		}
+		if err := httpSrv.Shutdown(shutdownCtx); err != nil {
+			log.Printf("HTTP server shutdown error: %v", err)
+		}
+	}()
+
+	log.Printf("Server listening on :%s", port)
+	if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Fatal(err)
+	}
+}
+
+func (srv *Server) routes() *http.ServeMux {
 	mux := http.NewServeMux()
 	// Public.
 	mux.HandleFunc("/health", srv.handleHealth)
@@ -1547,27 +1573,7 @@ func main() {
 	// Public user profiles (auth-only).
 	mux.HandleFunc("/users/", srv.authMiddleware(srv.handleUsersSub))
 
-	httpSrv := &http.Server{
-		Addr:    ":" + port,
-		Handler: mux,
-	}
-	go func() {
-		<-bgCtx.Done()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if srv.profiles != nil {
-			n := srv.profiles.FlushDirty(shutdownCtx)
-			log.Printf("Graceful shutdown: flushed %d dirty user profiles", n)
-		}
-		if err := httpSrv.Shutdown(shutdownCtx); err != nil {
-			log.Printf("HTTP server shutdown error: %v", err)
-		}
-	}()
-
-	log.Printf("Server listening on :%s", port)
-	if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		log.Fatal(err)
-	}
+	return mux
 }
 
 func (srv *Server) applyEventToUserProfile(ctx context.Context, uid string, ev EventInput) {
