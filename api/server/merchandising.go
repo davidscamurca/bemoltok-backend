@@ -12,6 +12,7 @@ import (
 	"github.com/bemol/bmltok-api/internal/auth"
 	"github.com/bemol/bmltok-api/internal/catalog"
 	"github.com/bemol/bmltok-api/internal/merchandising"
+	"github.com/bemol/bmltok-api/internal/ranker"
 )
 
 // ── Admin HTTP Handlers (kept temporarily until Stage 11) ─────────────────────
@@ -140,7 +141,7 @@ type merchPreviewRequest struct {
 	ClientID       string                `json:"client_id"`
 	K              int                   `json:"k"`
 	Rule           *merchandising.MerchandisingRule `json:"rule,omitempty"`
-	Recommendation *RecommenderParams `json:"recommendation,omitempty"`
+	Recommendation *ranker.RecommenderParams `json:"recommendation,omitempty"`
 }
 
 type merchPreviewItem struct {
@@ -226,7 +227,7 @@ func (srv *Server) handleAdminMerchandisingPreview(w http.ResponseWriter, r *htt
 	if baseLimit < 50 {
 		baseLimit = 50
 	}
-	baselineAll, err := srv.recommendV2Internal(r.Context(), "", req.ClientID, RankOptions{
+	baselineAll, err := srv.rankerEngine().RecommendV2WithOverrides(r.Context(), "", req.ClientID, ranker.RankOptions{
 		Limit: baseLimit,
 		Now:   now,
 	}, nil, baseMerch)
@@ -235,7 +236,7 @@ func (srv *Server) handleAdminMerchandisingPreview(w http.ResponseWriter, r *htt
 		return
 	}
 
-	simAll, err := srv.recommendV2Internal(r.Context(), "", req.ClientID, RankOptions{
+	simAll, err := srv.rankerEngine().RecommendV2WithOverrides(r.Context(), "", req.ClientID, ranker.RankOptions{
 		Limit: req.K,
 		Now:   now,
 	}, req.Recommendation, simMerch)
@@ -283,7 +284,7 @@ func (srv *Server) handleAdminMerchandisingPreview(w http.ResponseWriter, r *htt
 		})
 	}
 
-	baselineTop := make([]Recommendation, 0, req.K)
+	baselineTop := make([]ranker.Recommendation, 0, req.K)
 	for i := 0; i < len(baselineAll) && i < req.K; i++ {
 		r := baselineAll[i].Recommendation
 		r.Category = catalog.CategoryDisplayName(r.Category)

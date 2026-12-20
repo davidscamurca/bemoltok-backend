@@ -4,17 +4,11 @@ import (
 	"context"
 	"crypto/subtle"
 	"errors"
-	"fmt"
 	"log"
-	"math"
 	"net/http"
 	"os"
 	"os/signal"
-	"runtime"
-	"sort"
 	"strconv"
-	"strings"
-	"sync"
 	"syscall"
 	"time"
 
@@ -28,6 +22,7 @@ import (
 	"cloud.google.com/go/firestore"
 	"github.com/bemol/bmltok-api/internal/social"
 	"github.com/bemol/bmltok-api/internal/events"
+	"github.com/bemol/bmltok-api/internal/ranker"
 )
 
 // ── Constants ─────────────────────────────────────────────────────────────────
@@ -85,14 +80,6 @@ type Server struct {
 	// Hot-swappable index encapsulated in IndexStore.
 	indexStore *catalog.IndexStore
 
-	// UCB stats refreshed from Firestore every statsRefreshRate.
-	// ucbScores is aligned 1:1 with idx.ProductIDs at the time of the last refresh.
-	statsMu          sync.RWMutex
-	productStats     map[string]events.ProductStats
-	ucbScores        []float32
-	totalImpressions int64
-	statsUpdatedAt   time.Time
-
 	artifactsDir string
 
 	// Auth / identity (Phase 2).
@@ -126,7 +113,9 @@ type Server struct {
 	besearch *besearch.Client
 
 	// Remote recommender configuration runtime and cache
-	recRuntime recommenderRuntime
+	recConfig *ranker.ConfigStore
+	// Ranking engine (V1 + V2 + UCB1 stats)
+	ranker *ranker.Engine
 
 	// v2 real-time user affinity profiles (RAM LRU + Firestore write-behind)
 	profiles *profile.AffinityStore
@@ -135,60 +124,36 @@ type Server struct {
 	merch *merchandising.Engine
 }
 
-// ── Scored + min-heap ─────────────────────────────────────────────────────────
-
-type scored struct {
-	idx   int
-	score float32
-}
-
-type topK struct {
-	items []scored
-	cap_  int
-}
-
-func newTopK(k int) topK {
-	return topK{items: make([]scored, 0, k), cap_: k}
-}
-
-func (t *topK) push(s scored) {
-	if len(t.items) < t.cap_ {
-		t.items = append(t.items, s)
-		i := len(t.items) - 1
-		for i > 0 {
-			p := (i - 1) / 2
-			if t.items[p].score <= t.items[i].score {
-				break
-			}
-			t.items[p], t.items[i] = t.items[i], t.items[p]
-			i = p
-		}
-	} else if s.score > t.items[0].score {
-		t.items[0] = s
-		n := len(t.items)
-		i := 0
-		for {
-			sm := i
-			if l := 2*i + 1; l < n && t.items[l].score < t.items[sm].score {
-				sm = l
-			}
-			if r := 2*i + 2; r < n && t.items[r].score < t.items[sm].score {
-				sm = r
-			}
-			if sm == i {
-				break
-			}
-			t.items[i], t.items[sm] = t.items[sm], t.items[i]
-			i = sm
-		}
+func (srv *Server) configStore() *ranker.ConfigStore {
+	if srv.recConfig != nil {
+		return srv.recConfig
 	}
+	var fsClient *firestore.Client
+	if srv.fb != nil {
+		fsClient = srv.fb.Firestore
+	}
+	alpha := float32(0.7)
+	if idx := srv.getIndex(); idx != nil && idx.Alpha > 0 && idx.Alpha <= 1 {
+		alpha = idx.Alpha
+	}
+	srv.recConfig = ranker.NewConfigStore(fsClient, alpha)
+	return srv.recConfig
 }
 
-func (t *topK) sorted() []scored {
-	res := make([]scored, len(t.items))
-	copy(res, t.items)
-	sort.Slice(res, func(a, b int) bool { return res[a].score > res[b].score })
-	return res
+func (srv *Server) rankerEngine() *ranker.Engine {
+	if srv.ranker != nil {
+		return srv.ranker
+	}
+	return ranker.NewEngine(
+		srv.indexStore,
+		srv.configStore(),
+		srv.merch,
+		srv.profiles,
+		srv.accountStore(),
+		srv.vtex,
+		srv.eventsService(),
+		srv.filterVtexStock,
+	)
 }
 
 func (srv *Server) eventsService() *events.Service {
@@ -223,336 +188,6 @@ func (srv *Server) getIndex() *catalog.Index {
 	return srv.indexStore.Get()
 }
 
-// ── UCB1 ──────────────────────────────────────────────────────────────────────
-
-
-// ── UCB1 ──────────────────────────────────────────────────────────────────────
-
-// buildUCBScores computes a UCB1 exploration bonus for every product, aligned
-// with the productIDs slice. Products with >= warmThreshold impressions get
-// 0 (warm); unseen products get 1 (maximum exploration).
-func buildUCBScores(productIDs []string, stats map[string]events.ProductStats, total int64, c float32, warmThreshold int64) []float32 {
-	if c < 0 {
-		c = ucbC
-	}
-	if warmThreshold <= 0 {
-		warmThreshold = ucbWarmThreshold
-	}
-	scores := make([]float32, len(productIDs))
-	logTotal := float32(math.Log(float64(total + 1)))
-	for i, pid := range productIDs {
-		s, ok := stats[pid]
-		if !ok || s.Impressions == 0 {
-			scores[i] = 1.0
-			continue
-		}
-		if s.Impressions >= warmThreshold {
-			scores[i] = 0.0
-			continue
-		}
-		mean := float32(s.PositiveSignals / float64(s.Impressions))
-		explore := c * float32(math.Sqrt(float64(logTotal)/float64(s.Impressions)))
-		scores[i] = mean + explore
-	}
-	return scores
-}
-
-// ── Stats refresh ─────────────────────────────────────────────────────────────
-
-// refreshStats loads the product_stats counters from Firestore (maintained
-// inline by handleEvents) and rebuilds the in-memory ucbScores slice.
-// Safe to call concurrently.
-func (srv *Server) refreshStats() error {
-	if srv.fb == nil {
-		return nil
-	}
-
-	stats, totalImpressions, err := srv.eventsService().LoadProductStats(context.Background())
-	if err != nil {
-		return fmt.Errorf("loading product_stats: %w", err)
-	}
-
-	var productIDs []string
-	if idx := srv.getIndex(); idx != nil {
-		productIDs = idx.ProductIDs
-	}
-
-	recCfg := srv.GetActiveRecommenderConfig()
-	c := recCfg.Recommendation.UcbC
-	warm := recCfg.Recommendation.UcbWarmThreshold
-
-	ucb := buildUCBScores(productIDs, stats, totalImpressions, c, warm)
-
-	srv.statsMu.Lock()
-	srv.productStats = stats
-	srv.ucbScores = ucb
-	srv.totalImpressions = totalImpressions
-	srv.statsUpdatedAt = time.Now()
-	srv.statsMu.Unlock()
-
-	log.Printf("Stats refreshed: %d products tracked, %d total impressions",
-		len(stats), totalImpressions)
-	return nil
-}
-
-func (srv *Server) startStatsRefresh() {
-	go func() {
-		if err := srv.refreshStats(); err != nil {
-			log.Printf("Initial stats refresh failed: %v", err)
-		}
-		for {
-			recCfg := srv.GetActiveRecommenderConfig()
-			intervalSec := recCfg.Recommendation.StatsRefreshSeconds
-			if intervalSec < MinStatsRefreshSeconds {
-				intervalSec = int(statsRefreshRate / time.Second)
-			}
-			time.Sleep(time.Duration(intervalSec) * time.Second)
-			if err := srv.refreshStats(); err != nil {
-				log.Printf("Stats refresh error: %v", err)
-			}
-		}
-	}()
-}
-
-// ── Recommendation ────────────────────────────────────────────────────────────
-
-var numWorkers = runtime.NumCPU()
-
-// Recommend returns the top-k products for clientID, ranked by:
-//
-//	score = alpha·dot(client_emb, product_emb)
-//	       + (1-alpha)·product_popularity
-//	       + ucbGamma·ucb1_boost
-//
-// The UCB1 term connects real-time interaction signals to the ranking.
-// Propensity is score[i] / sum(top-k scores), used for IPW in offline eval.
-func (srv *Server) Recommend(clientID string, k int) ([]Recommendation, error) {
-	idx := srv.getIndex()
-
-	ci, ok := idx.ClientMap[clientID]
-	if !ok {
-		return nil, fmt.Errorf("client not found: %s", clientID)
-	}
-
-	srv.statsMu.RLock()
-	ucbScores := srv.ucbScores
-	statsSnap := srv.productStats
-	srv.statsMu.RUnlock()
-
-	dims := idx.Dims
-	query := idx.ClientEmb[ci*dims : (ci+1)*dims : (ci+1)*dims]
-	nProducts := len(idx.ProductIDs)
-	recCfg := srv.GetActiveRecommenderConfig()
-	alpha := recCfg.Recommendation.HybridAlpha
-	if alpha <= 0 || alpha > 1 {
-		alpha = idx.Alpha
-	}
-	beta := float32(1.0) - alpha
-	gamma := recCfg.Recommendation.UcbGamma
-	if gamma < 0 {
-		gamma = ucbGamma
-	}
-	prodEmb := idx.ProductEmb
-	prodPop := idx.ProductPop
-
-	if k > nProducts {
-		k = nProducts
-	}
-
-	hasUCB := len(ucbScores) == nProducts
-
-	workers := numWorkers
-	chunkSize := (nProducts + workers - 1) / workers
-	localHeaps := make([]topK, workers)
-
-	var wg sync.WaitGroup
-	for w := 0; w < workers; w++ {
-		wg.Add(1)
-		go func(w int) {
-			defer wg.Done()
-			start := w * chunkSize
-			end := start + chunkSize
-			if end > nProducts {
-				end = nProducts
-			}
-			h := newTopK(k)
-			for i := start; i < end; i++ {
-				off := i * dims
-				row := prodEmb[off : off+dims : off+dims]
-
-				// Unrolled dot product (8-wide, same as original).
-				var s0, s1, s2, s3, s4, s5, s6, s7 float32
-				j := 0
-				for ; j+7 < dims; j += 8 {
-					s0 += query[j] * row[j]
-					s1 += query[j+1] * row[j+1]
-					s2 += query[j+2] * row[j+2]
-					s3 += query[j+3] * row[j+3]
-					s4 += query[j+4] * row[j+4]
-					s5 += query[j+5] * row[j+5]
-					s6 += query[j+6] * row[j+6]
-					s7 += query[j+7] * row[j+7]
-				}
-				dot := s0 + s1 + s2 + s3 + s4 + s5 + s6 + s7
-				for ; j < dims; j++ {
-					dot += query[j] * row[j]
-				}
-
-				score := alpha*dot + beta*prodPop[i]
-				if hasUCB {
-					score += gamma * ucbScores[i]
-				}
-				h.push(scored{idx: i, score: score})
-			}
-			localHeaps[w] = h
-		}(w)
-	}
-	wg.Wait()
-
-	merged := newTopK(k)
-	for w := 0; w < workers; w++ {
-		for _, s := range localHeaps[w].items {
-			merged.push(s)
-		}
-	}
-
-	top := merged.sorted()
-
-	// Propensity: score[i] / sum(top-K scores).
-	// Approximates P(item|policy) for the exposed items only.
-	// Guaranteed > 0 because min score after softmax is positive.
-	var scoreSum float64
-	for _, s := range top {
-		if float64(s.score) > 0 {
-			scoreSum += float64(s.score)
-		}
-	}
-
-	recs := make([]Recommendation, len(top))
-	for i, s := range top {
-		pid := idx.ProductIDs[s.idx]
-		pm := idx.Meta[pid]
-
-		var propensity float64
-		if scoreSum > 0 {
-			propensity = float64(s.score) / scoreSum
-		}
-
-		ps, hasStat := statsSnap[pid]
-		isNew := !hasStat || ps.Impressions < ucbWarmThreshold
-
-		recs[i] = Recommendation{
-			Rank:       i + 1,
-			ProductID:  pid,
-			Name:       pm.Name,
-			Score:      float64(s.score),
-			Price:      pm.Price,
-			Category:   pm.Category,
-			IsNew:      isNew,
-			Propensity: propensity,
-		}
-	}
-	return recs, nil
-}
-
-// Similar returns the top-k products most similar to productID by embedding
-// distance. Does not apply UCB or popularity — pure content similarity.
-func (srv *Server) Similar(productID string, k int) ([]Recommendation, error) {
-	idx := srv.getIndex()
-
-	pi, ok := idx.ProductMap[productID]
-	if !ok {
-		return nil, fmt.Errorf("product not found: %s", productID)
-	}
-	dims := idx.Dims
-	query := idx.ProductEmb[pi*dims : (pi+1)*dims : (pi+1)*dims]
-	prodEmb := idx.ProductEmb
-	nProducts := len(idx.ProductIDs)
-	kHeap := k + 1
-
-	workers := numWorkers
-	chunkSize := (nProducts + workers - 1) / workers
-	localHeaps := make([]topK, workers)
-
-	var wg sync.WaitGroup
-	for w := 0; w < workers; w++ {
-		wg.Add(1)
-		go func(w int) {
-			defer wg.Done()
-			start := w * chunkSize
-			end := start + chunkSize
-			if end > nProducts {
-				end = nProducts
-			}
-			h := newTopK(kHeap)
-			for i := start; i < end; i++ {
-				off := i * dims
-				row := prodEmb[off : off+dims : off+dims]
-
-				var s0, s1, s2, s3, s4, s5, s6, s7 float32
-				j := 0
-				for ; j+7 < dims; j += 8 {
-					s0 += query[j] * row[j]
-					s1 += query[j+1] * row[j+1]
-					s2 += query[j+2] * row[j+2]
-					s3 += query[j+3] * row[j+3]
-					s4 += query[j+4] * row[j+4]
-					s5 += query[j+5] * row[j+5]
-					s6 += query[j+6] * row[j+6]
-					s7 += query[j+7] * row[j+7]
-				}
-				dot := s0 + s1 + s2 + s3 + s4 + s5 + s6 + s7
-				for ; j < dims; j++ {
-					dot += query[j] * row[j]
-				}
-				h.push(scored{idx: i, score: dot})
-			}
-			localHeaps[w] = h
-		}(w)
-	}
-	wg.Wait()
-
-	merged := newTopK(kHeap)
-	for w := 0; w < workers; w++ {
-		for _, s := range localHeaps[w].items {
-			merged.push(s)
-		}
-	}
-
-	srv.statsMu.RLock()
-	statsSnap := srv.productStats
-	srv.statsMu.RUnlock()
-
-	top := merged.sorted()
-	recs := make([]Recommendation, 0, k)
-	for _, s := range top {
-		if idx.ProductIDs[s.idx] == productID {
-			continue
-		}
-		pid := idx.ProductIDs[s.idx]
-		pm := idx.Meta[pid]
-
-		ps, hasStat := statsSnap[pid]
-		isNew := !hasStat || ps.Impressions < ucbWarmThreshold
-
-		recs = append(recs, Recommendation{
-			Rank:      len(recs) + 1,
-			ProductID: pid,
-			Name:      pm.Name,
-			Score:     float64(s.score),
-			Price:     pm.Price,
-			Category:  pm.Category,
-			IsNew:     isNew,
-		})
-		if len(recs) >= k {
-			break
-		}
-	}
-	return recs, nil
-}
-
-// ── HTTP helpers ──────────────────────────────────────────────────────────────
-
 func writeJSON(w http.ResponseWriter, status int, v interface{}) {
 	httpx.WriteJSON(w, status, v)
 }
@@ -567,18 +202,9 @@ func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst interface{}) boo
 // ── Handlers ──────────────────────────────────────────────────────────────────
 
 func (srv *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
-	srv.statsMu.RLock()
-	updatedAt := srv.statsUpdatedAt
-	srv.statsMu.RUnlock()
-
-	var statsAge string
-	if !updatedAt.IsZero() {
-		statsAge = time.Since(updatedAt).Round(time.Second).String()
-	}
-
 	writeJSON(w, 200, HealthResponse{
 		Status:             "ok",
-		StatsAge:           statsAge,
+		StatsAge:           srv.rankerEngine().StatsAge(),
 		FirestoreConnected: srv.fb != nil,
 	})
 }
@@ -588,114 +214,6 @@ func (srv *Server) authService() *auth.Service {
 		return srv.auth
 	}
 	return auth.NewService(nil, nil, nil, auth.Config{AdminToken: srv.adminToken})
-}
-
-func (srv *Server) handleRecommend(w http.ResponseWriter, r *http.Request) {
-	// Two shapes are supported during the auth rollout:
-	//   - Legacy: GET /recommend/{client_id}  (client_id in the path)
-	//   - New:    GET /recommend               (client_id resolved from the token)
-	clientID := strings.Trim(strings.TrimPrefix(r.URL.Path, "/recommend"), "/")
-	if clientID == "" {
-		uid, ok := auth.UIDFromContext(r.Context())
-		if !ok {
-			writeJSON(w, 401, map[string]string{"error": "missing client_id or auth token"})
-			return
-		}
-		cid, err := srv.accountStore().ResolveClientID(r.Context(), uid)
-		if err != nil {
-			if err == profile.ErrNoClientLink {
-				writeJSON(w, 409, map[string]string{"error": "no ID_CLIENTE linked; call POST /me/client-id first"})
-				return
-			}
-			writeJSON(w, 500, map[string]string{"error": err.Error()})
-			return
-		}
-		clientID = cid
-	}
-	k := defaultK
-	if qs := r.URL.Query().Get("k"); qs != "" {
-		if v, err := strconv.Atoi(qs); err == nil && v > 0 && v <= maxK {
-			k = v
-		}
-	}
-
-	t := time.Now()
-	recs, err := srv.Recommend(clientID, k)
-	latency := float64(time.Since(t).Microseconds()) / 1000.0
-
-	if err != nil {
-		writeJSON(w, 404, map[string]string{"error": err.Error()})
-		return
-	}
-	writeJSON(w, 200, RecommendResponse{
-		ClientID:        clientID,
-		Recommendations: recs,
-		LatencyMs:       latency,
-	})
-}
-
-func (srv *Server) handleSimilar(w http.ResponseWriter, r *http.Request) {
-	productID := strings.TrimPrefix(r.URL.Path, "/similar/")
-	if productID == "" {
-		writeJSON(w, 400, map[string]string{"error": "missing product_id"})
-		return
-	}
-	k := defaultK
-	if qs := r.URL.Query().Get("k"); qs != "" {
-		if v, err := strconv.Atoi(qs); err == nil && v > 0 && v <= maxK {
-			k = v
-		}
-	}
-
-	t := time.Now()
-	fetchK := k
-	if srv.vtex != nil && srv.filterVtexStock {
-		fetchK = k * 5
-		if fetchK < 50 {
-			fetchK = 50
-		}
-		if fetchK > 150 {
-			fetchK = 150
-		}
-	}
-
-	sims, err := srv.Similar(productID, fetchK)
-	if err != nil {
-		writeJSON(w, 404, map[string]string{"error": err.Error()})
-		return
-	}
-
-	if srv.vtex != nil && srv.filterVtexStock && len(sims) > 0 {
-		refIDs := make([]string, len(sims))
-		for i, s := range sims {
-			refIDs[i] = s.ProductID
-		}
-		availMap := srv.vtex.ResolveAvailabilityBatch(refIDs)
-		filtered := make([]Recommendation, 0, k)
-		for _, s := range sims {
-			avail, ok := availMap[s.ProductID]
-			if !ok || !avail.InStock || avail.Price <= 0 || avail.ImageURL == "" {
-				continue
-			}
-			p := avail.Price
-			s.Price = &p
-			s.Rank = len(filtered) + 1
-			filtered = append(filtered, s)
-			if len(filtered) >= k {
-				break
-			}
-		}
-		sims = filtered
-	} else if len(sims) > k {
-		sims = sims[:k]
-	}
-
-	latency := float64(time.Since(t).Microseconds()) / 1000.0
-	writeJSON(w, 200, SimilarResponse{
-		ProductID: productID,
-		Similar:   sims,
-		LatencyMs: latency,
-	})
 }
 
 // handleAdminReload hot-swaps the embedding index without restarting the server.
@@ -726,20 +244,8 @@ func (srv *Server) handleAdminReload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Rebuild UCB slice aligned with the new product list.
-	srv.statsMu.RLock()
-	stats := srv.productStats
-	total := srv.totalImpressions
-	srv.statsMu.RUnlock()
-
-	recCfg := srv.GetActiveRecommenderConfig()
-	newUCB := buildUCBScores(newIdx.ProductIDs, stats, total, recCfg.Recommendation.UcbC, recCfg.Recommendation.UcbWarmThreshold)
-
 	srv.indexStore.Swap(newIdx)
-
-	srv.statsMu.Lock()
-	srv.ucbScores = newUCB
-	srv.statsMu.Unlock()
+	srv.rankerEngine().RebuildUCB(newIdx)
 
 	if srv.merch != nil {
 		srv.merch.BuildIndexes(newIdx)
@@ -785,7 +291,6 @@ func main() {
 	srv := &Server{
 		indexStore:          catalog.NewIndexStore(idx),
 		artifactsDir:        artifactsDir,
-		productStats:        make(map[string]events.ProductStats),
 		adminToken:      adminToken,
 		filterVtexStock: os.Getenv("FILTER_VTEX_STOCK") != "false",
 	}
@@ -854,7 +359,7 @@ func main() {
 			authRequired, allowedEmailDomain)
 		// UCB1 stats are sourced from Firestore (product_stats), maintained
 		// inline by handleEvents/handleClickout.
-		srv.startStatsRefresh()
+		// Stats refresh starts after ranker Engine is wired below.
 
 		// UGC posts (photos/video). Optional: disabled if the bucket or the URL
 		// signer SA cannot be resolved. Signing uses IAM signBlob (no key file),
@@ -873,8 +378,13 @@ func main() {
 	}
 
 	// Recommender remote configuration initialization & Cloud Run background convergence syncer.
-	srv.initRecommenderConfig(context.Background())
-	srv.startRecommenderConfigSyncer(30 * time.Second)
+	var recFS *firestore.Client
+	if srv.fb != nil {
+		recFS = srv.fb.Firestore
+	}
+	srv.recConfig = ranker.NewConfigStore(recFS, idx.Alpha)
+	srv.recConfig.Init(context.Background())
+	srv.recConfig.StartSyncer(30 * time.Second)
 
 	bgCtx, bgCancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer bgCancel()
@@ -886,6 +396,10 @@ func main() {
 	srv.social = social.NewService(fsClient, srv.media, srv.accounts, srv.authService())
 	srv.profiles = profile.NewAffinityStore(fsClient, profile.DefaultMaxCachedUsers)
 	srv.events = events.NewService(fsClient, srv.indexStore, srv.profiles, srv.authService())
+	srv.ranker = ranker.NewEngine(srv.indexStore, srv.recConfig, srv.merch, srv.profiles, srv.accounts, srv.vtex, srv.events, srv.filterVtexStock)
+	if srv.fb != nil {
+		srv.ranker.StartStatsRefresh()
+	}
 	srv.profileHandler = profile.NewHandler(srv.accounts, srv.profiles, srv.indexStore, srv.media, directory, dirHMACSecret)
 	if srv.fb != nil {
 		srv.profiles.StartDirtyFlushWorker(bgCtx, 10*time.Second)
@@ -924,7 +438,9 @@ func (srv *Server) routes() *http.ServeMux {
 	mux := http.NewServeMux()
 	// Public.
 	mux.HandleFunc("/health", srv.handleHealth)
-	mux.HandleFunc("/similar/", srv.handleSimilar)
+	rankerEng := srv.rankerEngine()
+	cfgStore := srv.configStore()
+	mux.HandleFunc("/similar/", rankerEng.HandleSimilar)
 	evSvc := srv.eventsService()
 	mux.HandleFunc("/trends", evSvc.HandleTrends)
 	mux.HandleFunc("/auth/send-link", authSvc.HandleSendLink)
@@ -935,8 +451,8 @@ func (srv *Server) routes() *http.ServeMux {
 	mux.HandleFunc("/admin/reload", srv.handleAdminReload)
 
 	// Public / Client configuration endpoints.
-	mux.HandleFunc("/config/weights", srv.handleConfigWeights)
-	mux.HandleFunc("/config/recommender", srv.handleConfigRecommender)
+	mux.HandleFunc("/config/weights", cfgStore.HandleConfigWeights)
+	mux.HandleFunc("/config/recommender", cfgStore.HandleConfigRecommender)
 
 	// Admin remote config & audit endpoints (protected by RequireAdmin).
 	mux.HandleFunc("/admin/recommender/configs", authSvc.RequireAdmin(srv.handleAdminRecommenderConfigs))
@@ -956,8 +472,8 @@ func (srv *Server) routes() *http.ServeMux {
 	// Identity-aware routes. authSvc.Middleware verifies a Bearer token when present
 	// and, while authRequired=false, lets legacy (X-User-Id / path) requests pass.
 	mux.HandleFunc("/feed", authSvc.Middleware(srv.handleFeed))
-	mux.HandleFunc("/recommend/", authSvc.Middleware(srv.handleRecommend)) // legacy /recommend/{id}
-	mux.HandleFunc("/recommend", authSvc.Middleware(srv.handleRecommend))  // new token flow
+	mux.HandleFunc("/recommend/", authSvc.Middleware(rankerEng.HandleRecommend)) // legacy /recommend/{id}
+	mux.HandleFunc("/recommend", authSvc.Middleware(rankerEng.HandleRecommend))  // new token flow
 	mux.HandleFunc("/events", authSvc.Middleware(evSvc.HandleEvents))
 	mux.HandleFunc("/clickout", authSvc.Middleware(evSvc.HandleClickout))
 	mux.HandleFunc("/experiments", authSvc.Middleware(evSvc.HandleExperiments))

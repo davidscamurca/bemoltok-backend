@@ -1,4 +1,4 @@
-package main
+package ranker
 
 import (
 	"context"
@@ -7,49 +7,24 @@ import (
 	"strings"
 	"sync"
 	"time"
+
 	"github.com/bemol/bmltok-api/internal/catalog"
+	"github.com/bemol/bmltok-api/internal/events"
 	"github.com/bemol/bmltok-api/internal/merchandising"
 	"github.com/bemol/bmltok-api/internal/profile"
-	"github.com/bemol/bmltok-api/internal/events"
 )
 
 type RankOptions struct {
 	Limit      int
 	ExcludeIDs map[string]struct{}
 	Now        time.Time
+	RNG        *rand.Rand // optional; nil uses time.Now().UnixNano()
 }
 
 type RankedProduct struct {
 	Recommendation
 	SlotType    string `json:"slot_type,omitempty"`
 	MerchRuleID string `json:"merch_rule_id,omitempty"`
-}
-
-func dotProductSIMD(a, b []float32) float32 {
-	n := len(a)
-	if len(b) < n {
-		n = len(b)
-	}
-	if n == 0 {
-		return 0
-	}
-	var s0, s1, s2, s3, s4, s5, s6, s7 float32
-	j := 0
-	for ; j+7 < n; j += 8 {
-		s0 += a[j] * b[j]
-		s1 += a[j+1] * b[j+1]
-		s2 += a[j+2] * b[j+2]
-		s3 += a[j+3] * b[j+3]
-		s4 += a[j+4] * b[j+4]
-		s5 += a[j+5] * b[j+5]
-		s6 += a[j+6] * b[j+6]
-		s7 += a[j+7] * b[j+7]
-	}
-	dot := s0 + s1 + s2 + s3 + s4 + s5 + s6 + s7
-	for ; j < n; j++ {
-		dot += a[j] * b[j]
-	}
-	return dot
 }
 
 type candScoredV2 struct {
@@ -59,11 +34,11 @@ type candScoredV2 struct {
 	merchRuleID string
 }
 
-func (srv *Server) RecommendV2(ctx context.Context, uid, clientID string, opts RankOptions) ([]RankedProduct, error) {
-	return srv.recommendV2Internal(ctx, uid, clientID, opts, nil, nil)
+func (e *Engine) RecommendV2(ctx context.Context, uid, clientID string, opts RankOptions) ([]RankedProduct, error) {
+	return e.RecommendV2WithOverrides(ctx, uid, clientID, opts, nil, nil)
 }
 
-func (srv *Server) recommendV2Internal(
+func (e *Engine) RecommendV2WithOverrides(
 	ctx context.Context,
 	uid, clientID string,
 	opts RankOptions,
@@ -71,43 +46,43 @@ func (srv *Server) recommendV2Internal(
 	merchOverride *merchandising.CompiledMerch,
 ) ([]RankedProduct, error) {
 	if opts.Limit <= 0 {
-		opts.Limit = defaultK
+		opts.Limit = DefaultK
 	}
-	if opts.Limit > maxK {
-		opts.Limit = maxK
+	if opts.Limit > MaxK {
+		opts.Limit = MaxK
 	}
 	now := opts.Now
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
 
-	idx := srv.getIndex()
+	idx := e.indexStore.Get()
 	if idx == nil || len(idx.ProductIDs) == 0 {
 		return nil, nil
 	}
 
-	srv.statsMu.RLock()
-	ucbScores := srv.ucbScores
-	statsSnap := srv.productStats
-	srv.statsMu.RUnlock()
+	e.statsMu.RLock()
+	ucbScores := e.ucbScores
+	statsSnap := e.productStats
+	e.statsMu.RUnlock()
 
 	var cfg RecommenderParams
 	if cfgOverride != nil {
-		cfg = cfgOverride.normalizedV2()
+		cfg = cfgOverride.NormalizedV2()
 	} else {
-		cfg = srv.GetActiveRecommenderConfig().Recommendation.normalizedV2()
+		cfg = e.cfgStore.GetActive().Recommendation.NormalizedV2()
 	}
 
 	var merchSnap merchandising.CompiledMerch
 	if merchOverride != nil {
 		merchSnap = *merchOverride
-	} else if srv.merch != nil {
-		merchSnap = srv.merch.Snapshot()
+	} else if e.merch != nil {
+		merchSnap = e.merch.Snapshot()
 	}
 
 	var prof *profile.UserAffinityProfile
-	if srv.profiles != nil && uid != "" {
-		prof = srv.profiles.GetOrLoad(ctx, uid)
+	if e.affinity != nil && uid != "" {
+		prof = e.affinity.GetOrLoad(ctx, uid)
 	} else {
 		prof = profile.NewEmptyAffinityProfile(uid, now)
 	}
@@ -146,8 +121,8 @@ func (srv *Server) recommendV2Internal(
 	for id := range opts.ExcludeIDs {
 		skipSet[id] = struct{}{}
 	}
-	if srv.vtex != nil && srv.filterVtexStock {
-		for id := range srv.vtex.KnownUnavailableSet() {
+	if e.vtex != nil && e.filterVTEXStock {
+		for id := range e.vtex.KnownUnavailableSet() {
 			skipSet[id] = struct{}{}
 		}
 	}
@@ -171,14 +146,14 @@ func (srv *Server) recommendV2Internal(
 		candK = nProducts
 	}
 
-	workers := numWorkers
+	workers := e.workers
 	if workers < 1 {
 		workers = 1
 	}
 	chunkSize := (nProducts + workers - 1) / workers
 
 	maxPasses := 1
-	if srv.vtex != nil && srv.filterVtexStock {
+	if e.vtex != nil && e.filterVTEXStock {
 		maxPasses = 3
 	}
 	candidates := make([]candScoredV2, 0, opts.Limit*2)
@@ -306,12 +281,12 @@ func (srv *Server) recommendV2Internal(
 
 		// Post-processing: VTEX Stock Filter
 		var availMap map[string]catalog.SKUAvailability
-		if srv.vtex != nil && srv.filterVtexStock {
+		if e.vtex != nil && e.filterVTEXStock {
 			refIDs := make([]string, len(top))
 			for i, s := range top {
 				refIDs[i] = idx.ProductIDs[s.idx]
 			}
-			availMap = srv.vtex.ResolveAvailabilityBatch(refIDs)
+			availMap = e.vtex.ResolveAvailabilityBatch(refIDs)
 		}
 
 		for _, s := range top {
@@ -335,7 +310,7 @@ func (srv *Server) recommendV2Internal(
 		}
 	}
 
-	return assembleWindowV2(idx, statsSnap, candidates, merchSnap.QuotaRules, opts.Limit, cfg), nil
+	return assembleWindowV2(idx, statsSnap, candidates, merchSnap.QuotaRules, opts.Limit, cfg, opts.RNG), nil
 }
 
 func assembleWindowV2(
@@ -345,6 +320,7 @@ func assembleWindowV2(
 	quotaRules []merchandising.QuotaRule,
 	limit int,
 	cfg RecommenderParams,
+	rng *rand.Rand,
 ) []RankedProduct {
 	if len(candidates) == 0 || limit <= 0 {
 		return nil
@@ -399,7 +375,9 @@ func assembleWindowV2(
 		expSum += math.Exp((c.score - maxS) / tau)
 	}
 
-	rng := rand.New(rand.NewSource(time.Now().UnixNano()))
+	if rng == nil {
+		rng = rand.New(rand.NewSource(time.Now().UnixNano()))
+	}
 
 	for pos := 0; pos < limit && len(chosen) < limit; pos++ {
 		pickedIdx := -1
@@ -503,7 +481,7 @@ func assembleWindowV2(
 		}
 
 		ps, hasStat := statsSnap[pid]
-		isNew := !hasStat || ps.Impressions < ucbWarmThreshold
+		isNew := !hasStat || ps.Impressions < UCBWarmThreshold
 
 		out[i] = RankedProduct{
 			Recommendation: Recommendation{

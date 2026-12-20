@@ -15,6 +15,7 @@ import (
 	"github.com/bemol/bmltok-api/internal/catalog"
 	"github.com/bemol/bmltok-api/internal/profile"
 	"github.com/bemol/bmltok-api/internal/social"
+	"github.com/bemol/bmltok-api/internal/ranker"
 )
 
 const (
@@ -87,7 +88,7 @@ func (srv *Server) handleFeed(w http.ResponseWriter, r *http.Request) {
 	}
 
 	versionParam := strings.TrimSpace(r.URL.Query().Get("version"))
-	engineVer := srv.GetActiveRecommenderConfig().Recommendation.EngineVersion
+	engineVer := srv.configStore().GetActive().Recommendation.EngineVersion
 	useV2 := versionParam == "2" || (versionParam != "1" && engineVer == "v2")
 
 	if useV2 {
@@ -113,16 +114,16 @@ func (srv *Server) handleFeed(w http.ResponseWriter, r *http.Request) {
 	}
 	limit := feedDefaultLimit
 	if v := strings.TrimSpace(r.URL.Query().Get("limit")); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= maxK {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= ranker.MaxK {
 			limit = n
 		}
 	}
 
 	productK := cursor + limit + feedMaxPostsScan
-	if productK > maxK {
-		productK = maxK
+	if productK > ranker.MaxK {
+		productK = ranker.MaxK
 	}
-	recs, err := srv.Recommend(clientID, productK)
+	recs, err := srv.rankerEngine().Recommend(clientID, productK)
 	if err != nil {
 		writeJSON(w, 404, map[string]string{"error": err.Error()})
 		return
@@ -182,7 +183,7 @@ func (srv *Server) handleFeed(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	gap := srv.GetActiveRecommenderConfig().Feed.PostGap
+	gap := srv.configStore().GetActive().Feed.PostGap
 	if gap < 1 {
 		gap = feedDefaultPostGap
 	}
@@ -212,9 +213,9 @@ func (srv *Server) handleFeedV2(w http.ResponseWriter, r *http.Request, uid stri
 		clientID = ""
 	}
 
-	limit := defaultK
+	limit := ranker.DefaultK
 	if v := strings.TrimSpace(r.URL.Query().Get("limit")); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= maxK {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= ranker.MaxK {
 			limit = n
 		}
 	}
@@ -228,7 +229,7 @@ func (srv *Server) handleFeedV2(w http.ResponseWriter, r *http.Request, uid stri
 		}
 	}
 
-	ranked, err := srv.RecommendV2(r.Context(), uid, clientID, RankOptions{
+	ranked, err := srv.rankerEngine().RecommendV2(r.Context(), uid, clientID, ranker.RankOptions{
 		Limit:      limit,
 		ExcludeIDs: excludeSet,
 		Now:        time.Now().UTC(),
@@ -291,7 +292,7 @@ func (srv *Server) handleFeedV2(w http.ResponseWriter, r *http.Request, uid stri
 		})
 	}
 
-	gap := srv.GetActiveRecommenderConfig().Feed.PostGap
+	gap := srv.configStore().GetActive().Feed.PostGap
 	if gap < 1 {
 		gap = feedDefaultPostGap
 	}
@@ -316,7 +317,7 @@ func (srv *Server) similarToPool(pool map[string]struct{}, k int) map[string]str
 		if n >= 8 {
 			break
 		}
-		sims, err := srv.Similar(pid, k)
+		sims, err := srv.rankerEngine().Similar(pid, k)
 		if err != nil {
 			continue
 		}

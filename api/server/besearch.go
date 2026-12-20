@@ -47,19 +47,17 @@ func (srv *Server) handleAdminDiagnosticsIntegrations(w http.ResponseWriter, r *
 		totalProducts = len(idx.ProductIDs)
 	}
 
-	statsAge := "never"
-	srv.statsMu.RLock()
-	if !srv.statsUpdatedAt.IsZero() {
-		statsAge = time.Since(srv.statsUpdatedAt).Round(time.Second).String()
+	statsAge := srv.rankerEngine().StatsAge()
+	if statsAge == "" {
+		statsAge = "never"
 	}
-	srv.statsMu.RUnlock()
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"generated_at": time.Now().UTC().Format(time.RFC3339),
 		"besearch":     besearchStatus,
 		"vtex":         vtexStatus,
 		"runtime": map[string]interface{}{
-			"engine_version":     srv.GetActiveRecommenderConfig().Recommendation.EngineVersion,
+			"engine_version":     srv.configStore().GetActive().Recommendation.EngineVersion,
 			"total_products":     totalProducts,
 			"cached_profiles":    cachedProfiles,
 			"active_merch_rules": activeMerchRules,

@@ -19,6 +19,7 @@ import (
 	"github.com/bemol/bmltok-api/internal/merchandising"
 	"github.com/bemol/bmltok-api/internal/profile"
 	"github.com/bemol/bmltok-api/internal/events"
+	"github.com/bemol/bmltok-api/internal/ranker"
 )
 
 func writeFloat32Bin(t *testing.T, path string, vals []float32) {
@@ -94,7 +95,6 @@ func newDegradedContractServer(t *testing.T, authRequired bool) *Server {
 	srv := &Server{
 		indexStore:      catalog.NewIndexStore(idx),
 		artifactsDir:    dir,
-		productStats:    make(map[string]events.ProductStats),
 		auth:            auth.NewService(nil, nil, nil, auth.Config{AuthRequired: authRequired, AdminToken: "test-admin-secret"}),
 		adminToken:      "test-admin-secret",
 		filterVtexStock: true,
@@ -102,7 +102,7 @@ func newDegradedContractServer(t *testing.T, authRequired bool) *Server {
 		profiles:        profile.NewAffinityStore(nil, profile.DefaultMaxCachedUsers),
 		merch:           merchandising.NewEngine(idx),
 	}
-	srv.SetActiveRecommenderConfig(DefaultRecommenderConfig(idx.Alpha))
+	srv.configStore().SetActive(ranker.DefaultConfig(idx.Alpha))
 	return srv
 }
 
@@ -347,7 +347,8 @@ func TestRoutesContractDecodeJSONBodyAndHealthStatsAge(t *testing.T) {
 
 	// Health with non-zero statsUpdatedAt populates stats_age
 	srv := newDegradedContractServer(t, false)
-	srv.statsUpdatedAt = time.Now().Add(-5 * time.Second)
+	srv.ranker = srv.rankerEngine()
+	srv.ranker.SetStatsUpdatedAtForTest(time.Now().Add(-5 * time.Second))
 	req = httptest.NewRequest(http.MethodGet, "/health", nil)
 	rec = httptest.NewRecorder()
 	srv.handleHealth(rec, req)
