@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/bemol/bmltok-api/internal/auth"
+	"github.com/bemol/bmltok-api/internal/besearch"
 	"github.com/bemol/bmltok-api/internal/catalog"
 	"github.com/bemol/bmltok-api/internal/httpx"
 	"github.com/bemol/bmltok-api/internal/media"
@@ -163,7 +164,7 @@ type Server struct {
 
 	// besearch proxies /besearch/v1/* to Bemol's BeSearch APIM using Entra ID
 	// client_credentials OAuth2 + Ocp-Apim-Subscription-Key (all server-side).
-	besearch *besearchClient
+	besearch *besearch.Client
 
 	// commentStoreOverride allows in-memory comment persistence in tests.
 	// nil means use Firestore via srv.fb.
@@ -1248,8 +1249,8 @@ func main() {
 	}
 
 	// BeSearch APIM proxy (OAuth2 Entra ID + Subscription Key).
-	if srv.besearch = newBesearchClientFromEnv(); srv.besearch != nil {
-		log.Printf("BeSearch APIM proxy enabled (base=%s)", srv.besearch.baseURL)
+	if srv.besearch = besearch.NewClientFromEnv(); srv.besearch != nil {
+		log.Printf("BeSearch APIM proxy enabled (base=%s)", srv.besearch.BaseURL())
 	} else {
 		log.Printf("BeSearch APIM proxy disabled (BESEARCH_* env vars incomplete)")
 	}
@@ -1406,7 +1407,7 @@ func (srv *Server) routes() *http.ServeMux {
 	mux.HandleFunc("/catalog/search", authSvc.Middleware(catHandler.HandleSearch))
 
 	// BeSearch APIM proxy (auth-only). Entra ID + APIM keys stay on the BFF.
-	mux.HandleFunc("/besearch/v1/", authSvc.Middleware(srv.handleBesearchProxy))
+	mux.HandleFunc("/besearch/v1/", authSvc.Middleware(srv.besearch.HandleProxy))
 
 	// Public user profiles (auth-only).
 	mux.HandleFunc("/users/", authSvc.Middleware(srv.handleUsersSub))

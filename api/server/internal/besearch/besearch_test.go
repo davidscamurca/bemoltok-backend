@@ -1,4 +1,4 @@
-package main
+package besearch
 
 import (
 	"bytes"
@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/bemol/bmltok-api/internal/httpx"
 )
 
 func TestBesearchProxyOAuthCacheAndEndpoints(t *testing.T) {
@@ -28,7 +30,7 @@ func TestBesearchProxyOAuthCacheAndEndpoints(t *testing.T) {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]interface{}{
+		httpx.WriteJSON(w, http.StatusOK, map[string]interface{}{
 			"access_token": "entra-tok-1",
 			"expires_in":   3600,
 			"token_type":   "Bearer",
@@ -48,9 +50,9 @@ func TestBesearchProxyOAuthCacheAndEndpoints(t *testing.T) {
 		w.Header().Set("X-Request-Id", "req-abc-123")
 		switch r.URL.Path {
 		case "/v1/saude":
-			writeJSON(w, http.StatusOK, map[string]interface{}{"status": "ok"})
+			httpx.WriteJSON(w, http.StatusOK, map[string]interface{}{"status": "ok"})
 		case "/v1/buscar-texto":
-			writeJSON(w, http.StatusOK, map[string]interface{}{
+			httpx.WriteJSON(w, http.StatusOK, map[string]interface{}{
 				"consulta":   r.URL.Query().Get("q"),
 				"resultados": []map[string]interface{}{{"sku": "390333", "nome": "Geladeira"}},
 				"total":      1,
@@ -63,7 +65,7 @@ func TestBesearchProxyOAuthCacheAndEndpoints(t *testing.T) {
 			}
 			defer file.Close()
 			data, _ := io.ReadAll(file)
-			writeJSON(w, http.StatusOK, map[string]interface{}{
+			httpx.WriteJSON(w, http.StatusOK, map[string]interface{}{
 				"filename":   hdr.Filename,
 				"size":       len(data),
 				"resultados": []map[string]interface{}{{"sku": "390333"}},
@@ -74,7 +76,7 @@ func TestBesearchProxyOAuthCacheAndEndpoints(t *testing.T) {
 	}))
 	defer apimSrv.Close()
 
-	bc := &besearchClient{
+	bc := &Client{
 		baseURL:         apimSrv.URL + "/v1",
 		tenantID:        "tenant-1",
 		scope:           "api://besearch/.default",
@@ -85,12 +87,11 @@ func TestBesearchProxyOAuthCacheAndEndpoints(t *testing.T) {
 		httpClient:      &http.Client{Timeout: 5 * time.Second},
 		rateWindow:      make(map[string][]time.Time),
 	}
-	srv := &Server{besearch: bc}
 
 	// 1. Health check
 	req := httptest.NewRequest(http.MethodGet, "/besearch/v1/saude", nil)
 	rr := httptest.NewRecorder()
-	srv.handleBesearchProxy(rr, req)
+	bc.HandleProxy(rr, req)
 	if rr.Code != http.StatusOK {
 		t.Fatalf("expected 200 on /saude, got %d: %s", rr.Code, rr.Body.String())
 	}
@@ -101,7 +102,7 @@ func TestBesearchProxyOAuthCacheAndEndpoints(t *testing.T) {
 	// 2. Text search (must reuse cached Entra token — tokenCalls still 1)
 	req = httptest.NewRequest(http.MethodGet, "/besearch/v1/buscar-texto?q=geladeira&top_k=5", nil)
 	rr = httptest.NewRecorder()
-	srv.handleBesearchProxy(rr, req)
+	bc.HandleProxy(rr, req)
 	if rr.Code != http.StatusOK {
 		t.Fatalf("expected 200 on /buscar-texto, got %d: %s", rr.Code, rr.Body.String())
 	}
@@ -122,7 +123,7 @@ func TestBesearchProxyOAuthCacheAndEndpoints(t *testing.T) {
 	req = httptest.NewRequest(http.MethodPost, "/besearch/v1/buscar?top_k=5", &mpBuf)
 	req.Header.Set("Content-Type", mw.FormDataContentType())
 	rr = httptest.NewRecorder()
-	srv.handleBesearchProxy(rr, req)
+	bc.HandleProxy(rr, req)
 	if rr.Code != http.StatusOK {
 		t.Fatalf("expected 200 on /buscar, got %d: %s", rr.Code, rr.Body.String())
 	}
@@ -141,7 +142,7 @@ func TestBesearchProxyOAuthCacheAndEndpoints(t *testing.T) {
 	// 4. Disallowed operational route must return 404
 	req = httptest.NewRequest(http.MethodPost, "/besearch/v1/reindexar", nil)
 	rr = httptest.NewRecorder()
-	srv.handleBesearchProxy(rr, req)
+	bc.HandleProxy(rr, req)
 	if rr.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 on operational route /reindexar, got %d", rr.Code)
 	}
@@ -149,7 +150,7 @@ func TestBesearchProxyOAuthCacheAndEndpoints(t *testing.T) {
 
 func TestBesearchCircuitBreaker(t *testing.T) {
 	tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]interface{}{
+		httpx.WriteJSON(w, http.StatusOK, map[string]interface{}{
 			"access_token": "tok",
 			"expires_in":   3600,
 		})
@@ -163,7 +164,7 @@ func TestBesearchCircuitBreaker(t *testing.T) {
 	}))
 	defer apimSrv.Close()
 
-	bc := &besearchClient{
+	bc := &Client{
 		baseURL:         apimSrv.URL + "/v1",
 		tenantID:        "t",
 		scope:           "s",
@@ -174,19 +175,18 @@ func TestBesearchCircuitBreaker(t *testing.T) {
 		httpClient:      &http.Client{Timeout: 2 * time.Second},
 		rateWindow:      make(map[string][]time.Time),
 	}
-	srv := &Server{besearch: bc}
 
 	for i := 0; i < besearchCBThreshold; i++ {
 		req := httptest.NewRequest(http.MethodGet, "/besearch/v1/saude", nil)
 		rr := httptest.NewRecorder()
-		srv.handleBesearchProxy(rr, req)
+		bc.HandleProxy(rr, req)
 	}
 	hitsBefore := atomic.LoadInt32(&upstreamHits)
 
 	// Next call must fail fast with 503 without hitting upstream
 	req := httptest.NewRequest(http.MethodGet, "/besearch/v1/saude", nil)
 	rr := httptest.NewRecorder()
-	srv.handleBesearchProxy(rr, req)
+	bc.HandleProxy(rr, req)
 	if rr.Code != http.StatusServiceUnavailable {
 		t.Fatalf("expected 503 when circuit is open, got %d", rr.Code)
 	}
@@ -197,14 +197,14 @@ func TestBesearchCircuitBreaker(t *testing.T) {
 
 func TestBesearchProbeConditionalAccessAndLogs(t *testing.T) {
 	tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusBadRequest, map[string]string{
+		httpx.WriteJSON(w, http.StatusBadRequest, map[string]string{
 			"error":             "invalid_grant",
 			"error_description": "AADSTS53003: Access has been blocked by Conditional Access policies. Trace ID: abc",
 		})
 	}))
 	defer tokenSrv.Close()
 
-	bc := &besearchClient{
+	bc := &Client{
 		baseURL:         "https://api-qas.bemol.com.br/besearch/v1",
 		tenantID:        "tenant-123",
 		scope:           "api://scope/.default",
@@ -227,7 +227,7 @@ func TestBesearchProbeConditionalAccessAndLogs(t *testing.T) {
 		t.Fatalf("expected AADSTS53003 recorded in recent_logs, got %+v", probe.RecentLogs)
 	}
 	// Ensure no secrets leak in statusSnapshot
-	snap := bc.statusSnapshot()
+	snap := bc.StatusSnapshot()
 	raw, _ := json.Marshal(snap)
 	if strings.Contains(string(raw), "super-secret-value") || strings.Contains(string(raw), "sub-key-secret") {
 		t.Fatalf("secret leaked in statusSnapshot: %s", string(raw))

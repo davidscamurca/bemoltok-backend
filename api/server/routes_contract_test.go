@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/bemol/bmltok-api/internal/auth"
+	"github.com/bemol/bmltok-api/internal/besearch"
 	"github.com/bemol/bmltok-api/internal/catalog"
 	"github.com/bemol/bmltok-api/internal/merchandising"
 )
@@ -286,10 +287,7 @@ func TestRoutesContractCORSPreflight(t *testing.T) {
 
 func TestRoutesContractAuthRequiredAndBesearchWhitelist(t *testing.T) {
 	srv := newDegradedContractServer(t, true)
-	srv.besearch = &besearchClient{
-		baseURL:    "http://127.0.0.1:1/besearch/v1",
-		httpClient: &http.Client{Timeout: time.Second},
-	}
+	srv.besearch = besearch.NewClientForTest("http://127.0.0.1:1/besearch/v1", &http.Client{Timeout: time.Second})
 	mux := srv.routes()
 
 	// Missing Authorization header must return 401 on protected routes.
