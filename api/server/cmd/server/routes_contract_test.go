@@ -13,14 +13,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bemol/bmltok-api/internal/admin"
 	"github.com/bemol/bmltok-api/internal/auth"
 	"github.com/bemol/bmltok-api/internal/besearch"
 	"github.com/bemol/bmltok-api/internal/catalog"
 	"github.com/bemol/bmltok-api/internal/events"
+	"github.com/bemol/bmltok-api/internal/feed"
 	"github.com/bemol/bmltok-api/internal/httpx"
 	"github.com/bemol/bmltok-api/internal/merchandising"
 	"github.com/bemol/bmltok-api/internal/profile"
 	"github.com/bemol/bmltok-api/internal/ranker"
+	"github.com/bemol/bmltok-api/internal/social"
 )
 
 func writeFloat32Bin(t *testing.T, path string, vals []float32) {
@@ -85,7 +88,7 @@ func writeTestArtifacts(t *testing.T, dir string, legacy bool) {
 	}
 }
 
-func newDegradedContractServer(t *testing.T, authRequired bool) *Server {
+func newDegradedContractDeps(t *testing.T, authRequired bool, adminToken string) routeDeps {
 	t.Helper()
 	dir := t.TempDir()
 	writeTestArtifacts(t, dir, false)
@@ -93,23 +96,82 @@ func newDegradedContractServer(t *testing.T, authRequired bool) *Server {
 	if err != nil {
 		t.Fatalf("loadIndex: %v", err)
 	}
-	srv := &Server{
-		indexStore:      catalog.NewIndexStore(idx),
-		artifactsDir:    dir,
-		auth:            auth.NewService(nil, nil, nil, auth.Config{AuthRequired: authRequired, AdminToken: "test-admin-secret"}),
-		adminToken:      "test-admin-secret",
-		filterVtexStock: true,
-		accounts:        profile.NewAccountStore(nil, nil),
-		profiles:        profile.NewAffinityStore(nil, profile.DefaultMaxCachedUsers),
-		merch:           merchandising.NewEngine(idx),
+	indexStore := catalog.NewIndexStore(idx)
+	authSvc := auth.NewService(nil, nil, nil, auth.Config{AuthRequired: authRequired, AdminToken: adminToken})
+	accounts := profile.NewAccountStore(nil, nil)
+	affinity := profile.NewAffinityStore(nil, profile.DefaultMaxCachedUsers)
+	merchEng := merchandising.NewEngine(idx)
+	cfgStore := ranker.NewConfigStore(nil, idx.Alpha)
+	cfgStore.SetActive(ranker.DefaultConfig(idx.Alpha))
+	eventsSvc := events.NewService(nil, indexStore, affinity, authSvc)
+	socialSvc := social.NewService(nil, nil, accounts, authSvc)
+	rankerEng := ranker.NewEngine(indexStore, cfgStore, merchEng, affinity, accounts, nil, eventsSvc, true)
+	profileHandler := profile.NewHandler(accounts, affinity, indexStore, nil, nil, "")
+	feedHandler := feed.NewHandler(rankerEng, cfgStore, socialSvc, accounts, indexStore, nil, true)
+	catalogHandler := catalog.NewHandler(nil)
+	adminHandler := admin.NewHandler(nil, dir, adminToken, indexStore, nil, true, nil, affinity, rankerEng, cfgStore, merchEng)
+
+	return routeDeps{
+		authSvc:            authSvc,
+		rankerEng:          rankerEng,
+		cfgStore:           cfgStore,
+		eventsSvc:          eventsSvc,
+		socialSvc:          socialSvc,
+		profileHandler:     profileHandler,
+		feedHandler:        feedHandler,
+		catalogHandler:     catalogHandler,
+		besearchCli:        nil,
+		adminHandler:       adminHandler,
+		firestoreConnected: false,
 	}
-	srv.configStore().SetActive(ranker.DefaultConfig(idx.Alpha))
-	return srv
+}
+
+func TestLoadEnvConfigDefaults(t *testing.T) {
+	for _, k := range []string{
+		"PORT", "ARTIFACTS_DIR", "AUTH_REQUIRED", "ALLOWED_EMAIL_DOMAIN",
+		"ADMIN_TOKEN", "DIRECTORY_FILE", "DIRECTORY_HMAC_SECRET",
+		"FILTER_VTEX_STOCK", "UGC_BUCKET", "UGC_SIGNER_SA",
+	} {
+		t.Setenv(k, "")
+	}
+	cfg := LoadEnvConfig()
+	if cfg.Port != "8080" {
+		t.Errorf("Port=%q, want 8080", cfg.Port)
+	}
+	if cfg.ArtifactsDir != "/data/artifacts" {
+		t.Errorf("ArtifactsDir=%q, want /data/artifacts", cfg.ArtifactsDir)
+	}
+	if cfg.DirectoryFile != "/data/artifacts/email_cli.hashed.csv" {
+		t.Errorf("DirectoryFile=%q, want /data/artifacts/email_cli.hashed.csv", cfg.DirectoryFile)
+	}
+	if cfg.AuthRequired {
+		t.Errorf("AuthRequired=true, want false")
+	}
+	if !cfg.FilterVTEXStock {
+		t.Errorf("FilterVTEXStock=false, want true")
+	}
+	if cfg.UGCBucket != "bemoltok-dev-ugc" {
+		t.Errorf("UGCBucket=%q, want bemoltok-dev-ugc", cfg.UGCBucket)
+	}
+
+	t.Setenv("ARTIFACTS_DIR", "/custom/dir")
+	t.Setenv("FILTER_VTEX_STOCK", "false")
+	t.Setenv("AUTH_REQUIRED", "true")
+	cfg = LoadEnvConfig()
+	if cfg.DirectoryFile != "/custom/dir/email_cli.hashed.csv" {
+		t.Errorf("DirectoryFile=%q, want /custom/dir/email_cli.hashed.csv", cfg.DirectoryFile)
+	}
+	if cfg.FilterVTEXStock {
+		t.Errorf("FilterVTEXStock=true, want false")
+	}
+	if !cfg.AuthRequired {
+		t.Errorf("AuthRequired=false, want true")
+	}
 }
 
 func TestRoutesContractDegradedAndAuth(t *testing.T) {
-	srv := newDegradedContractServer(t, false)
-	mux := srv.routes()
+	deps := newDegradedContractDeps(t, false, "test-admin-secret")
+	mux := buildMux(deps)
 
 	// Routes that currently do NOT enforce HTTP method (preserve exact behavior).
 	noMethodCheckRoutes := []string{
@@ -240,9 +302,8 @@ func TestRoutesContractDegradedAndAuth(t *testing.T) {
 }
 
 func TestRoutesContractAdminReloadDisabled(t *testing.T) {
-	srv := newDegradedContractServer(t, false)
-	srv.adminToken = ""
-	mux := srv.routes()
+	deps := newDegradedContractDeps(t, false, "")
+	mux := buildMux(deps)
 
 	req := httptest.NewRequest(http.MethodPost, "/admin/reload", nil)
 	rec := httptest.NewRecorder()
@@ -253,8 +314,8 @@ func TestRoutesContractAdminReloadDisabled(t *testing.T) {
 }
 
 func TestRoutesContractCORSPreflight(t *testing.T) {
-	srv := newDegradedContractServer(t, false)
-	mux := srv.routes()
+	deps := newDegradedContractDeps(t, false, "test-admin-secret")
+	mux := buildMux(deps)
 
 	corsRoutes := []string{
 		"/config/weights",
@@ -289,9 +350,9 @@ func TestRoutesContractCORSPreflight(t *testing.T) {
 }
 
 func TestRoutesContractAuthRequiredAndBesearchWhitelist(t *testing.T) {
-	srv := newDegradedContractServer(t, true)
-	srv.besearch = besearch.NewClientForTest("http://127.0.0.1:1/besearch/v1", &http.Client{Timeout: time.Second})
-	mux := srv.routes()
+	deps := newDegradedContractDeps(t, true, "test-admin-secret")
+	deps.besearchCli = besearch.NewClientForTest("http://127.0.0.1:1/besearch/v1", &http.Client{Timeout: time.Second})
+	mux := buildMux(deps)
 
 	// Missing Authorization header must return 401 on protected routes.
 	for _, path := range []string{"/feed", "/recommend", "/events", "/me", "/posts", "/catalog/search", "/besearch/v1/saude", "/users/u1"} {
@@ -313,8 +374,8 @@ func TestRoutesContractAuthRequiredAndBesearchWhitelist(t *testing.T) {
 	}
 
 	// Non-whitelisted BeSearch path must return 404 when invoked with identity.
-	srv.auth = auth.NewService(nil, nil, nil, auth.Config{AuthRequired: false, AdminToken: "test-admin-secret"})
-	mux = srv.routes()
+	deps.authSvc = auth.NewService(nil, nil, nil, auth.Config{AuthRequired: false, AdminToken: "test-admin-secret"})
+	mux = buildMux(deps)
 	req = httptest.NewRequest(http.MethodPost, "/besearch/v1/reindexar", nil)
 	rec = httptest.NewRecorder()
 	mux.ServeHTTP(rec, req)
@@ -347,12 +408,11 @@ func TestRoutesContractDecodeJSONBodyAndHealthStatsAge(t *testing.T) {
 	}
 
 	// Health with non-zero statsUpdatedAt populates stats_age
-	srv := newDegradedContractServer(t, false)
-	srv.ranker = srv.rankerEngine()
-	srv.ranker.SetStatsUpdatedAtForTest(time.Now().Add(-5 * time.Second))
+	deps := newDegradedContractDeps(t, false, "test-admin-secret")
+	deps.rankerEng.SetStatsUpdatedAtForTest(time.Now().Add(-5 * time.Second))
 	req = httptest.NewRequest(http.MethodGet, "/health", nil)
 	rec = httptest.NewRecorder()
-	srv.handleHealth(rec, req)
+	newHealthHandler(deps.rankerEng, deps.firestoreConnected)(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("health: got %d, want 200", rec.Code)
 	}
@@ -368,7 +428,7 @@ func TestRoutesContractDecodeJSONBodyAndHealthStatsAge(t *testing.T) {
 	req = httptest.NewRequest(http.MethodPost, "/me/avatar-upload-url", strings.NewReader(`{"content_type":"image/png"}`))
 	req = req.WithContext(auth.WithIdentity(req.Context(), "u1", ""))
 	rec = httptest.NewRecorder()
-	profile.NewHandler(srv.accounts, srv.profiles, srv.indexStore, srv.media, nil, "").HandleAvatarUploadURL(rec, req)
+	deps.profileHandler.HandleAvatarUploadURL(rec, req)
 	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "media storage not configured") {
 		t.Fatalf("avatar-upload-url: got %d body=%s", rec.Code, rec.Body.String())
 	}
