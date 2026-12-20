@@ -51,13 +51,18 @@ func AuthorDisplayLabel(email string) string {
 }
 
 
+type cachedClientLink struct {
+	clientID string
+	verified bool
+}
+
 // AccountStore encapsulates users/{uid} persistence, avatar URL hydration and
 // the in-memory uid -> bemolClientId cache.
 type AccountStore struct {
 	fs            *firestore.Client
 	media         *media.Store
 	clientIDMu    sync.RWMutex
-	clientIDCache map[string]string
+	clientIDCache map[string]cachedClientLink
 }
 
 // NewAccountStore constructs an AccountStore. fs and media may be nil in degraded mode.
@@ -65,7 +70,7 @@ func NewAccountStore(fs *firestore.Client, mediaStore *media.Store) *AccountStor
 	return &AccountStore{
 		fs:            fs,
 		media:         mediaStore,
-		clientIDCache: make(map[string]string),
+		clientIDCache: make(map[string]cachedClientLink),
 	}
 }
 
@@ -172,7 +177,7 @@ func (s *AccountStore) GetOrCreateUser(ctx context.Context, uid, email string) (
 		"email":      profile.Email,
 	}, firestore.MergeAll)
 
-	s.CacheClientID(uid, profile.BemolClientID)
+	s.CacheClientLink(uid, profile.BemolClientID, profile.ClientIDVerified)
 	return &profile, nil
 }
 
@@ -187,7 +192,7 @@ func (s *AccountStore) SetClientID(ctx context.Context, uid, clientID string, ve
 	if err != nil {
 		return nil, err
 	}
-	s.CacheClientID(uid, clientID)
+	s.CacheClientLink(uid, clientID, verified)
 
 	snap, err := doc.Get(ctx)
 	if err != nil {
@@ -201,43 +206,78 @@ func (s *AccountStore) SetClientID(ctx context.Context, uid, clientID string, ve
 	return &profile, nil
 }
 
-// resolveClientID maps a Firebase uid to its linked Bemol ID_CLIENTE, using an
+// ResolveClientID maps a Firebase uid to its linked Bemol ID_CLIENTE, using an
 // in-memory cache to avoid a Firestore read on every /recommend call.
 // Returns ErrNoClientLink when the user has not linked a client id yet.
 func (s *AccountStore) ResolveClientID(ctx context.Context, uid string) (string, error) {
+	cid, _, err := s.ResolveClientLink(ctx, uid)
+	return cid, err
+}
+
+// ResolveClientLink maps a Firebase uid to its linked Bemol ID_CLIENTE and
+// whether the link was verified by the authoritative HMAC directory.
+func (s *AccountStore) ResolveClientLink(ctx context.Context, uid string) (string, bool, error) {
 	s.clientIDMu.RLock()
-	cid, ok := s.clientIDCache[uid]
+	entry, ok := s.clientIDCache[uid]
 	s.clientIDMu.RUnlock()
 	if ok {
-		if cid == "" {
-			return "", ErrNoClientLink
+		if entry.clientID == "" {
+			return "", false, ErrNoClientLink
 		}
-		return cid, nil
+		return entry.clientID, entry.verified, nil
+	}
+	if s.fs == nil {
+		return "", false, ErrNoClientLink
 	}
 
 	snap, err := s.fs.Collection(UsersCollection).Doc(uid).Get(ctx)
 	if err != nil {
 		if status.Code(err) == codes.NotFound {
-			return "", ErrNoClientLink
+			return "", false, ErrNoClientLink
 		}
-		return "", err
+		return "", false, err
 	}
 	var profile UserProfile
 	if err := snap.DataTo(&profile); err != nil {
-		return "", err
+		return "", false, err
 	}
-	s.CacheClientID(uid, profile.BemolClientID)
+	s.CacheClientLink(uid, profile.BemolClientID, profile.ClientIDVerified)
 	if profile.BemolClientID == "" {
-		return "", ErrNoClientLink
+		return "", false, ErrNoClientLink
 	}
-	return profile.BemolClientID, nil
+	return profile.BemolClientID, profile.ClientIDVerified, nil
+}
+
+// IsClientIDVerified reports whether uid already holds a directory-verified
+// bemolClientId link (checking the in-memory cache first, then Firestore).
+func (s *AccountStore) IsClientIDVerified(ctx context.Context, uid string) (bool, error) {
+	if s == nil || uid == "" {
+		return false, nil
+	}
+	s.clientIDMu.RLock()
+	entry, ok := s.clientIDCache[uid]
+	s.clientIDMu.RUnlock()
+	if ok {
+		return entry.clientID != "" && entry.verified, nil
+	}
+	u, exists, err := s.GetUserDoc(ctx, uid)
+	if err != nil || !exists || u == nil {
+		return false, err
+	}
+	s.CacheClientLink(uid, u.BemolClientID, u.ClientIDVerified)
+	return u.BemolClientID != "" && u.ClientIDVerified, nil
 }
 
 func (s *AccountStore) CacheClientID(uid, clientID string) {
+	s.CacheClientLink(uid, clientID, false)
+}
+
+// CacheClientLink stores both the linked clientID and its verification state in memory.
+func (s *AccountStore) CacheClientLink(uid, clientID string, verified bool) {
 	s.clientIDMu.Lock()
 	if s.clientIDCache == nil {
-		s.clientIDCache = make(map[string]string)
+		s.clientIDCache = make(map[string]cachedClientLink)
 	}
-	s.clientIDCache[uid] = clientID
+	s.clientIDCache[uid] = cachedClientLink{clientID: clientID, verified: verified}
 	s.clientIDMu.Unlock()
 }

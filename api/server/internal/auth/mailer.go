@@ -148,8 +148,14 @@ func (e *sendgridError) Error() string {
 }
 
 // rateLimiter throttles by email (min interval between sends) and by IP
-// (max sends per rolling window). In-memory and per-instance, which is enough
-// for the current pilot scale.
+// (max sends per rolling window).
+//
+// Multi-instance note (Cloud Run): state is held in-memory per instance, so
+// effective limits multiply by active instance count (currently maxScale=3 for
+// bemoltok-bff) and reset on cold starts. This is acceptable for the current
+// corporate pilot scale; evolve to Redis/Memorystore, Firestore TTL counters,
+// or Cloud Armor if max-instances grows beyond pilot scale or traffic becomes
+// public outside the corporate domain.
 type rateLimiter struct {
 	mu            sync.Mutex
 	perEmail      map[string]time.Time

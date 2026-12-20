@@ -36,6 +36,23 @@ func (e *Engine) HandleRecommend(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		clientID = cid
+	} else if e.authSvc != nil && e.authSvc.AuthRequired() {
+		uid, ok := auth.UIDFromContext(r.Context())
+		if !ok {
+			httpx.WriteJSON(w, 401, map[string]string{"error": "authentication required"})
+			return
+		}
+		if !e.authSvc.IsAdmin(r.Context(), uid, auth.EmailFromContext(r.Context())) {
+			if e.accounts == nil {
+				httpx.WriteJSON(w, 403, map[string]string{"error": "forbidden"})
+				return
+			}
+			linkedID, verified, err := e.accounts.ResolveClientLink(r.Context(), uid)
+			if err != nil || linkedID != clientID || (!e.allowSelfDeclaredClientID && !verified) {
+				httpx.WriteJSON(w, 403, map[string]string{"error": "forbidden"})
+				return
+			}
+		}
 	}
 	k := DefaultK
 	if qs := r.URL.Query().Get("k"); qs != "" {

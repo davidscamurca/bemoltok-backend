@@ -1,7 +1,6 @@
 package admin
 
 import (
-	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
@@ -267,13 +266,14 @@ type activateRequest struct {
 }
 
 func (h *Handler) handleActivateRecommenderConfig(w http.ResponseWriter, r *http.Request, targetID string) {
+	var req activateRequest
+	if !httpx.DecodeOptionalJSONBody(w, r, &req) {
+		return
+	}
 	if h.fs == nil {
 		httpx.WriteJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "firestore unavailable"})
 		return
 	}
-
-	var req activateRequest
-	_ = json.NewDecoder(r.Body).Decode(&req)
 
 	targetRef := h.fs.Collection(ranker.ConfigsCollection).Doc(targetID)
 	targetSnap, err := targetRef.Get(r.Context())
@@ -363,13 +363,14 @@ func (h *Handler) handleActivateRecommenderConfig(w http.ResponseWriter, r *http
 }
 
 func (h *Handler) handleRollbackRecommenderConfig(w http.ResponseWriter, r *http.Request, targetID string) {
+	var req activateRequest
+	if !httpx.DecodeOptionalJSONBody(w, r, &req) {
+		return
+	}
 	if h.fs == nil {
 		httpx.WriteJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "firestore unavailable"})
 		return
 	}
-
-	var req activateRequest
-	_ = json.NewDecoder(r.Body).Decode(&req)
 
 	targetRef := h.fs.Collection(ranker.ConfigsCollection).Doc(targetID)
 	targetSnap, err := targetRef.Get(r.Context())

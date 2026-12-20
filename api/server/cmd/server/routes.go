@@ -9,6 +9,7 @@ import (
 	"github.com/bemol/bmltok-api/internal/catalog"
 	"github.com/bemol/bmltok-api/internal/events"
 	"github.com/bemol/bmltok-api/internal/feed"
+	"github.com/bemol/bmltok-api/internal/httpx"
 	"github.com/bemol/bmltok-api/internal/profile"
 	"github.com/bemol/bmltok-api/internal/ranker"
 	"github.com/bemol/bmltok-api/internal/social"
@@ -28,7 +29,7 @@ type routeDeps struct {
 	firestoreConnected bool
 }
 
-func buildMux(deps routeDeps) *http.ServeMux {
+func buildMux(deps routeDeps) http.Handler {
 	authSvc := deps.authSvc
 	mux := http.NewServeMux()
 
@@ -100,5 +101,5 @@ func buildMux(deps routeDeps) *http.ServeMux {
 	// Public user profiles (auth-only).
 	mux.HandleFunc("/users/", authSvc.Middleware(deps.socialSvc.HandleUsersSub))
 
-	return mux
+	return httpx.SecurityHeaders(mux)
 }

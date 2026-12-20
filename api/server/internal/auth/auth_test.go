@@ -5,9 +5,11 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -208,6 +210,15 @@ func TestAdminAuthorizationMiddleware(t *testing.T) {
 		t.Errorf("Expected 401 for invalid X-Admin-Token, got %d", w.Code)
 	}
 
+	// 3b. Empty X-Admin-Token -> 401
+	w = httptest.NewRecorder()
+	r = httptest.NewRequest("GET", "/admin/recommender/configs", nil)
+	r.Header.Set("X-Admin-Token", "")
+	protected(w, r)
+	if w.Code != http.StatusUnauthorized {
+		t.Errorf("Expected 401 for empty X-Admin-Token, got %d", w.Code)
+	}
+
 	// 4. Test IsAdmin check for allowlisted emails and non-admins
 	ctx := context.Background()
 	if !svc.IsAdmin(ctx, "any-uid", "admin@bemol.com.br") {
@@ -220,14 +231,55 @@ func TestAdminAuthorizationMiddleware(t *testing.T) {
 		t.Errorf("Regular user without admin role should NOT be admin")
 	}
 
-	// 5. CORS OPTIONS request should return 204
+	// 5. CORS OPTIONS request should return 204 with allowlisted origin and Vary: Origin
 	w = httptest.NewRecorder()
 	r = httptest.NewRequest("OPTIONS", "/admin/recommender/configs", nil)
+	r.Header.Set("Origin", "https://bemoltok-admin-dev.web.app")
 	protected(w, r)
 	if w.Code != http.StatusNoContent {
 		t.Errorf("Expected 204 for OPTIONS preflight, got %d", w.Code)
 	}
-	if w.Header().Get("Access-Control-Allow-Origin") != "*" {
-		t.Errorf("Missing CORS header Access-Control-Allow-Origin")
+	if got := w.Header().Get("Access-Control-Allow-Origin"); got != "https://bemoltok-admin-dev.web.app" {
+		t.Errorf("Expected allowlisted origin, got %q", got)
+	}
+	if got := w.Header().Get("Vary"); got != "Origin" {
+		t.Errorf("Expected Vary: Origin, got %q", got)
+	}
+
+	// 6. CORS OPTIONS with disallowed origin (including localhost in prod default) omits ACAO
+	w = httptest.NewRecorder()
+	r = httptest.NewRequest("OPTIONS", "/admin/recommender/configs", nil)
+	r.Header.Set("Origin", "http://localhost:5173")
+	protected(w, r)
+	if w.Code != http.StatusNoContent {
+		t.Errorf("Expected 204 for OPTIONS preflight, got %d", w.Code)
+	}
+	if got := w.Header().Get("Access-Control-Allow-Origin"); got != "" {
+		t.Errorf("Expected localhost origin omitted in prod default, got %q", got)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestSendGridErrorNeverLeaksAPIKey(t *testing.T) {
+	const apiKey = "SG.super-secret-sendgrid-key-999"
+	m := NewMailer(MailerConfig{APIKey: apiKey, From: "no-reply@bemol.com.br"})
+	m.client = &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusUnauthorized,
+				Body:       io.NopCloser(strings.NewReader(`{"errors":[{"message":"invalid key ` + apiKey + `"}]}`)),
+				Header:     make(http.Header),
+			}, nil
+		}),
+	}
+	err := m.SendHTML("u@bemol.com.br", "subj", "<p>hello</p>")
+	if err == nil {
+		t.Fatal("expected error on 401 from SendGrid")
+	}
+	if strings.Contains(err.Error(), apiKey) {
+		t.Fatalf("SENDGRID_API_KEY leaked in error: %v", err)
 	}
 }

@@ -155,7 +155,8 @@ func (b *Client) HandleProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		b.recordFailure()
-		log.Printf("besearch proxy %s %s: %v", r.Method, subPath, err)
+		cleanErr := b.sanitizeMessage(err.Error())
+		log.Printf("besearch proxy %s %s: %s", r.Method, subPath, cleanErr)
 		// Avoid duplicating entra_id_token logs already recorded in getAccessToken.
 		if !strings.Contains(err.Error(), "besearch token ") {
 			b.recordLog(LogEntry{
@@ -164,7 +165,7 @@ func (b *Client) HandleProxy(w http.ResponseWriter, r *http.Request) {
 				Method:    r.Method,
 				Path:      subPath,
 				ErrorCode: "upstream_error",
-				Message:   sanitizeBesearchMessage(err.Error()),
+				Message:   cleanErr,
 			})
 		}
 		httpx.WriteJSON(w, http.StatusServiceUnavailable, map[string]string{
@@ -175,6 +176,8 @@ func (b *Client) HandleProxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if res.StatusCode >= 400 {
+		redactedResp := b.redactSecrets(string(respBytes))
+		respBytes = []byte(redactedResp)
 		b.recordLog(LogEntry{
 			Timestamp:  time.Now().UTC(),
 			Stage:      "apim_proxy",
@@ -182,7 +185,7 @@ func (b *Client) HandleProxy(w http.ResponseWriter, r *http.Request) {
 			Path:       subPath,
 			StatusCode: res.StatusCode,
 			ErrorCode:  fmt.Sprintf("HTTP_%d", res.StatusCode),
-			Message:    sanitizeBesearchMessage(string(respBytes)),
+			Message:    sanitizeBesearchMessage(redactedResp),
 		})
 	}
 

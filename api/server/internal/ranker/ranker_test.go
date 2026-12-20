@@ -476,3 +476,68 @@ func TestAssembleWindowV2AntiMonotonyAndQuota(t *testing.T) {
 	}
 }
 
+func TestHandleRecommendAntiIDOR(t *testing.T) {
+	idx := &catalog.Index{
+		ClientMap:  map[string]int{"C1": 0, "C2": 1},
+		ProductMap: map[string]int{"P1": 0, "P2": 1},
+		ClientEmb:  []float32{1, 0, 0, 1},
+		ProductEmb: []float32{1, 0, 0, 1},
+		ProductPop: []float32{0.5, 0.5},
+		ClientIDs:  []string{"C1", "C2"},
+		ProductIDs: []string{"P1", "P2"},
+		Meta: map[string]catalog.ProductMeta{
+			"P1": {Name: "Prod 1", Category: "cat1"},
+			"P2": {Name: "Prod 2", Category: "cat2"},
+		},
+		Dims:  2,
+		Alpha: 0.7,
+	}
+
+	accounts := profile.NewAccountStore(nil, nil)
+	accounts.CacheClientLink("u_verified", "C1", true)
+	accounts.CacheClientLink("u_unverified", "C1", false)
+
+	authSvc := auth.NewService(nil, nil, nil, auth.Config{
+		AuthRequired: true,
+		AdminEmails:  []string{"admin@bemol.com.br"},
+	})
+	eng := NewEngine(catalog.NewIndexStore(idx), nil, nil, nil, accounts, nil, nil, false)
+	eng.SetAuthPolicy(authSvc, false)
+
+	// 1. Third-party client_id requested by non-admin -> 403 Forbidden
+	req := httptest.NewRequest(http.MethodGet, "/recommend/C2", nil)
+	req = req.WithContext(auth.WithIdentity(req.Context(), "u_verified", "user@bemol.com.br"))
+	rr := httptest.NewRecorder()
+	eng.HandleRecommend(rr, req)
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("third-party client_id: got %d, want 403 (body=%s)", rr.Code, rr.Body.String())
+	}
+
+	// 2. Own unverified client_id when ALLOW_SELF_DECLARED_CLIENT_ID=false -> 403 Forbidden
+	req = httptest.NewRequest(http.MethodGet, "/recommend/C1", nil)
+	req = req.WithContext(auth.WithIdentity(req.Context(), "u_unverified", "unver@bemol.com.br"))
+	rr = httptest.NewRecorder()
+	eng.HandleRecommend(rr, req)
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("unverified link with self-declared disabled: got %d, want 403 (body=%s)", rr.Code, rr.Body.String())
+	}
+
+	// 3. Own verified client_id -> 200 OK
+	req = httptest.NewRequest(http.MethodGet, "/recommend/C1", nil)
+	req = req.WithContext(auth.WithIdentity(req.Context(), "u_verified", "user@bemol.com.br"))
+	rr = httptest.NewRecorder()
+	eng.HandleRecommend(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("own verified client_id: got %d, want 200 (body=%s)", rr.Code, rr.Body.String())
+	}
+
+	// 4. Admin can query any client_id -> 200 OK
+	req = httptest.NewRequest(http.MethodGet, "/recommend/C2", nil)
+	req = req.WithContext(auth.WithIdentity(req.Context(), "u_admin", "admin@bemol.com.br"))
+	rr = httptest.NewRecorder()
+	eng.HandleRecommend(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("admin querying C2: got %d, want 200 (body=%s)", rr.Code, rr.Body.String())
+	}
+}
+

@@ -135,3 +135,48 @@ func TestComputeCategoryCentroidAndOnboardingHandlers(t *testing.T) {
 		t.Fatalf("unexpected affinity profile after onboarding: %+v", prof)
 	}
 }
+
+func TestHandleSetClientIDAntiIDOR(t *testing.T) {
+	idxStore := catalog.NewIndexStore(&catalog.Index{
+		ClientMap: map[string]int{"C1": 0, "C2": 1},
+	})
+
+	// 1. Non-admin self-declaration blocked (403) when ALLOW_SELF_DECLARED_CLIENT_ID=false.
+	accounts := NewAccountStore(nil, nil)
+	authSvc := auth.NewService(nil, nil, nil, auth.Config{
+		AuthRequired: true,
+		AdminEmails:  []string{"admin@bemol.com.br"},
+	})
+	h := NewHandler(accounts, nil, idxStore, nil, nil, "")
+	h.SetClientIDPolicy(authSvc, false)
+
+	req := httptest.NewRequest(http.MethodPost, "/me/client-id", bytes.NewBufferString(`{"bemol_client_id":"C2"}`))
+	req = req.WithContext(auth.WithIdentity(req.Context(), "u_regular", "user@bemol.com.br"))
+	rec := httptest.NewRecorder()
+	h.HandleSetClientID(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("self-declared disabled: got %d, want 403 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	// 2. Even with ALLOW_SELF_DECLARED_CLIENT_ID=true, overwriting a verified link is forbidden (403).
+	accounts.CacheClientLink("u_verified", "C1", true)
+	hAllow := NewHandler(accounts, nil, idxStore, nil, nil, "")
+	hAllow.SetClientIDPolicy(authSvc, true)
+
+	req = httptest.NewRequest(http.MethodPost, "/me/client-id", bytes.NewBufferString(`{"bemol_client_id":"C2"}`))
+	req = req.WithContext(auth.WithIdentity(req.Context(), "u_verified", "verified@bemol.com.br"))
+	rec = httptest.NewRecorder()
+	hAllow.HandleSetClientID(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("overwrite verified link: got %d, want 403 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	// 3. Admin bypasses non-admin restriction (reaches 503 when Firestore is nil, not 403).
+	req = httptest.NewRequest(http.MethodPost, "/me/client-id", bytes.NewBufferString(`{"bemol_client_id":"C2"}`))
+	req = req.WithContext(auth.WithIdentity(req.Context(), "u_admin", "admin@bemol.com.br"))
+	rec = httptest.NewRecorder()
+	h.HandleSetClientID(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("admin should pass anti-IDOR gate to 503 (fs==nil), got %d (body=%s)", rec.Code, rec.Body.String())
+	}
+}

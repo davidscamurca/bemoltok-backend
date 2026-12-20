@@ -163,22 +163,23 @@ func (b *Client) getAccessToken(ctx context.Context, forceRefresh bool) (string,
 	tStart := time.Now()
 	res, err := b.httpClient.Do(req)
 	if err != nil {
+		cleanErr := b.sanitizeMessage(err.Error())
 		b.recordLog(LogEntry{
 			Timestamp: time.Now().UTC(),
 			Stage:     "entra_id_token",
 			Method:    http.MethodPost,
 			Path:      "/oauth2/v2.0/token",
 			ErrorCode: "network_error",
-			Message:   sanitizeBesearchMessage(err.Error()),
+			Message:   cleanErr,
 			LatencyMs: time.Since(tStart).Milliseconds(),
 		})
-		return "", fmt.Errorf("besearch token fetch: %w", err)
+		return "", fmt.Errorf("besearch token fetch: %s", cleanErr)
 	}
 	defer res.Body.Close()
 
 	body, err := io.ReadAll(io.LimitReader(res.Body, 256<<10))
 	if err != nil {
-		return "", fmt.Errorf("besearch token read: %w", err)
+		return "", fmt.Errorf("besearch token read: %s", b.sanitizeMessage(err.Error()))
 	}
 	if res.StatusCode != http.StatusOK {
 		var errResp entraTokenResponse
@@ -193,6 +194,7 @@ func (b *Client) getAccessToken(ctx context.Context, forceRefresh bool) (string,
 				errCode = errResp.Error
 			}
 		}
+		cleanMsg := b.sanitizeMessage(errMsg)
 		b.recordLog(LogEntry{
 			Timestamp:  time.Now().UTC(),
 			Stage:      "entra_id_token",
@@ -200,10 +202,10 @@ func (b *Client) getAccessToken(ctx context.Context, forceRefresh bool) (string,
 			Path:       "/oauth2/v2.0/token",
 			StatusCode: res.StatusCode,
 			ErrorCode:  errCode,
-			Message:    sanitizeBesearchMessage(errMsg),
+			Message:    cleanMsg,
 			LatencyMs:  time.Since(tStart).Milliseconds(),
 		})
-		return "", errors.New(errMsg)
+		return "", errors.New(cleanMsg)
 	}
 
 	var parsed entraTokenResponse
@@ -267,6 +269,10 @@ func (b *Client) recordFailure() {
 	b.cbMu.Unlock()
 }
 
+// allowRate applies per-instance in-memory rate limiting for BeSearch proxy calls.
+// Multi-instance note (Cloud Run): effective rate scales with active instances
+// (currently maxScale=3) and resets on cold starts; migrate to Redis/Memorystore
+// or Cloud Armor if max-instances increases beyond pilot scale.
 func (b *Client) allowRate(key string, limit int) bool {
 	now := time.Now()
 	cutoff := now.Add(-time.Minute)
@@ -307,6 +313,34 @@ func extractAADSTSErrorCode(desc string) string {
 		return ""
 	}
 	return desc[idx:end]
+}
+
+func (b *Client) redactSecrets(raw string, extra ...string) string {
+	out := raw
+	if b != nil {
+		if b.clientSecret != "" {
+			out = strings.ReplaceAll(out, b.clientSecret, "[REDACTED]")
+		}
+		if b.subscriptionKey != "" {
+			out = strings.ReplaceAll(out, b.subscriptionKey, "[REDACTED]")
+		}
+		b.tokenMu.RLock()
+		tok := b.accessToken
+		b.tokenMu.RUnlock()
+		if tok != "" {
+			out = strings.ReplaceAll(out, tok, "[REDACTED]")
+		}
+	}
+	for _, s := range extra {
+		if s != "" {
+			out = strings.ReplaceAll(out, s, "[REDACTED]")
+		}
+	}
+	return out
+}
+
+func (b *Client) sanitizeMessage(raw string, extra ...string) string {
+	return sanitizeBesearchMessage(b.redactSecrets(raw, extra...))
 }
 
 func sanitizeBesearchMessage(raw string) string {
@@ -381,7 +415,7 @@ func (b *Client) Probe(ctx context.Context) ProbeResult {
 	res.EntraIDLatencyMs = time.Since(t0).Milliseconds()
 	if err != nil {
 		res.EntraIDOK = false
-		res.EntraIDError = sanitizeBesearchMessage(err.Error())
+		res.EntraIDError = b.sanitizeMessage(err.Error())
 		res.EntraIDCode = extractAADSTSErrorCode(res.EntraIDError)
 		res.RecentLogs = b.RecentLogs()
 		return res
@@ -394,7 +428,7 @@ func (b *Client) Probe(ctx context.Context) ProbeResult {
 	req, err := http.NewRequestWithContext(uCtx, http.MethodGet, b.baseURL+"/saude", nil)
 	if err != nil {
 		res.ApimLatencyMs = time.Since(t1).Milliseconds()
-		res.ApimError = sanitizeBesearchMessage(err.Error())
+		res.ApimError = b.sanitizeMessage(err.Error(), tok)
 		res.RecentLogs = b.RecentLogs()
 		return res
 	}
@@ -405,7 +439,7 @@ func (b *Client) Probe(ctx context.Context) ProbeResult {
 	upRes, err := b.httpClient.Do(req)
 	res.ApimLatencyMs = time.Since(t1).Milliseconds()
 	if err != nil {
-		res.ApimError = sanitizeBesearchMessage(err.Error())
+		res.ApimError = b.sanitizeMessage(err.Error(), tok)
 		b.recordLog(LogEntry{
 			Timestamp: time.Now().UTC(),
 			Stage:     "health_probe",
@@ -421,12 +455,13 @@ func (b *Client) Probe(ctx context.Context) ProbeResult {
 	defer upRes.Body.Close()
 
 	body, _ := io.ReadAll(io.LimitReader(upRes.Body, 256<<10))
+	redactedBody := b.redactSecrets(string(body), tok)
 	res.ApimStatus = upRes.StatusCode
 	var parsed interface{}
-	if json.Unmarshal(body, &parsed) == nil {
+	if json.Unmarshal([]byte(redactedBody), &parsed) == nil {
 		res.ApimBody = parsed
 	} else {
-		res.ApimBody = sanitizeBesearchMessage(string(body))
+		res.ApimBody = sanitizeBesearchMessage(redactedBody)
 	}
 
 	if upRes.StatusCode >= 200 && upRes.StatusCode < 300 {
@@ -443,7 +478,7 @@ func (b *Client) Probe(ctx context.Context) ProbeResult {
 			OK:         true,
 		})
 	} else {
-		res.ApimError = fmt.Sprintf("APIM /saude retornou HTTP %d: %s", upRes.StatusCode, sanitizeBesearchMessage(string(body)))
+		res.ApimError = fmt.Sprintf("APIM /saude retornou HTTP %d: %s", upRes.StatusCode, sanitizeBesearchMessage(redactedBody))
 		b.recordLog(LogEntry{
 			Timestamp:  time.Now().UTC(),
 			Stage:      "health_probe",

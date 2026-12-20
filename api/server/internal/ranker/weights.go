@@ -83,7 +83,12 @@ func (cs *ConfigStore) HandleConfigWeights(w http.ResponseWriter, r *http.Reques
 		httpx.WriteJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 		return
 	}
+	cs.WriteConfigWeights(w, r)
+}
 
+// WriteConfigWeights writes the active Flutter weights JSON payload without
+// altering CORS headers (used by both public /config/weights and admin routes).
+func (cs *ConfigStore) WriteConfigWeights(w http.ResponseWriter, r *http.Request) {
 	// Try reading active flutter weights config from Firestore if available
 	if cs.fs != nil {
 		activeDocRef := cs.fs.Collection(FlutterWeightsCollection).Doc("active")

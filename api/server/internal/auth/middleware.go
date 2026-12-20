@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"crypto/subtle"
 	"net/http"
 	"os"
 	"strings"
@@ -16,12 +17,14 @@ const usersCollection = "users"
 
 // Config configures authentication and admin authorization behavior.
 type Config struct {
-	AuthRequired       bool
-	AllowedEmailDomain string
-	AdminToken         string
-	HMACSecret         string
-	AdminEmails        []string
-	AdminUIDs          []string
+	AuthRequired        bool
+	AllowedEmailDomain  string
+	AdminToken          string
+	HMACSecret          string
+	AdminEmails         []string
+	AdminUIDs           []string
+	AdminAllowedOrigins []string
+	AllowLocalhostCORS  bool
 }
 
 // Service provides authentication middleware, admin authorization, OTP and Magic Link handlers.
@@ -174,15 +177,15 @@ func (s *Service) IsAdmin(ctx context.Context, uid, email string) bool {
 // RequireAdmin middleware verifies authentication and checks explicit admin privileges.
 func (s *Service) RequireAdmin(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		httpx.ApplyCORSHeaders(w)
+		httpx.ApplyAdminCORSHeaders(w, r, s.cfg.AdminAllowedOrigins, s.cfg.AllowLocalhostCORS)
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
 
-		// Check optional X-Admin-Token for CI/scripts/tools
+		// Check optional X-Admin-Token for CI/scripts/tools using constant-time compare.
 		if s.cfg.AdminToken != "" {
-			if tok := r.Header.Get("X-Admin-Token"); tok != "" && tok == s.cfg.AdminToken {
+			if tok := r.Header.Get("X-Admin-Token"); tok != "" && subtle.ConstantTimeCompare([]byte(tok), []byte(s.cfg.AdminToken)) == 1 {
 				ctx := WithIdentity(r.Context(), "admin-token-actor", "admin-token@bemol.com.br")
 				next(w, r.WithContext(ctx))
 				return

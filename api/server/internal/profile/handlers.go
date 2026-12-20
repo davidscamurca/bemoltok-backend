@@ -18,12 +18,22 @@ import (
 // Handler exposes /me, /me/profile, /me/avatar-upload-url, /me/client-id,
 // /me/interests and /onboarding/categories.
 type Handler struct {
-	accounts   *AccountStore
-	affinity   *AffinityStore
-	indexStore *catalog.IndexStore
-	media      *media.Store
-	directory  map[string]string
-	hmacSecret string
+	accounts                  *AccountStore
+	affinity                  *AffinityStore
+	indexStore                *catalog.IndexStore
+	media                     *media.Store
+	directory                 map[string]string
+	hmacSecret                string
+	authSvc                   *auth.Service
+	allowSelfDeclaredClientID bool
+}
+
+// SetClientIDPolicy configures anti-IDOR enforcement on POST /me/client-id.
+// When authSvc.AuthRequired() is true, non-admins cannot overwrite an existing
+// verified link, and self-declaration is rejected unless allowSelfDeclared is true.
+func (h *Handler) SetClientIDPolicy(authSvc *auth.Service, allowSelfDeclared bool) {
+	h.authSvc = authSvc
+	h.allowSelfDeclaredClientID = allowSelfDeclared
 }
 
 // NewHandler constructs a Handler. affinity is initialized in-memory if nil.
@@ -226,6 +236,30 @@ func (h *Handler) HandleSetClientID(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		httpx.WriteJSON(w, 405, map[string]string{"error": "method not allowed"})
 		return
+	}
+	if h.authSvc != nil && h.authSvc.AuthRequired() {
+		uid, ok := auth.UIDFromContext(r.Context())
+		if !ok {
+			httpx.WriteJSON(w, 401, map[string]string{"error": "authentication required"})
+			return
+		}
+		if !h.authSvc.IsAdmin(r.Context(), uid, auth.EmailFromContext(r.Context())) {
+			if h.accounts != nil {
+				verified, err := h.accounts.IsClientIDVerified(r.Context(), uid)
+				if err != nil {
+					httpx.WriteJSON(w, 500, map[string]string{"error": "profile error: " + err.Error()})
+					return
+				}
+				if verified {
+					httpx.WriteJSON(w, 403, map[string]string{"error": "verified client_id cannot be overwritten"})
+					return
+				}
+			}
+			if !h.allowSelfDeclaredClientID {
+				httpx.WriteJSON(w, 403, map[string]string{"error": "self-declared client_id is disabled"})
+				return
+			}
+		}
 	}
 	if h.accounts == nil || h.accounts.Firestore() == nil {
 		httpx.WriteJSON(w, 503, map[string]string{"error": "auth not configured"})

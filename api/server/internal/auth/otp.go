@@ -85,7 +85,7 @@ func (s *Service) HandleRequestCode(w http.ResponseWriter, r *http.Request) {
 
 // HandleAdminRequestCode handles OTP code generation for the Admin Web panel.
 func (s *Service) HandleAdminRequestCode(w http.ResponseWriter, r *http.Request) {
-	httpx.ApplyCORSHeaders(w)
+	httpx.ApplyAdminCORSHeaders(w, r, s.cfg.AdminAllowedOrigins, s.cfg.AllowLocalhostCORS)
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -176,7 +176,7 @@ func (s *Service) HandleVerifyCode(w http.ResponseWriter, r *http.Request) {
 
 // HandleAdminVerifyCode validates an OTP code for the Admin Web panel.
 func (s *Service) HandleAdminVerifyCode(w http.ResponseWriter, r *http.Request) {
-	httpx.ApplyCORSHeaders(w)
+	httpx.ApplyAdminCORSHeaders(w, r, s.cfg.AdminAllowedOrigins, s.cfg.AllowLocalhostCORS)
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)
 		return

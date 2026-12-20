@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"log"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -231,5 +232,105 @@ func TestBesearchProbeConditionalAccessAndLogs(t *testing.T) {
 	raw, _ := json.Marshal(snap)
 	if strings.Contains(string(raw), "super-secret-value") || strings.Contains(string(raw), "sub-key-secret") {
 		t.Fatalf("secret leaked in statusSnapshot: %s", string(raw))
+	}
+}
+
+func TestBesearchSecretRedactionAcrossResponsesLogsAndErrors(t *testing.T) {
+	const (
+		clientSecret = "besearch-super-secret-999"
+		subKey       = "apim-subscription-secret-888"
+		accessTok    = "eyJhbGciOiJSUzI1NiJ9.entra-live-access-token-777.sig"
+	)
+
+	var logBuf bytes.Buffer
+	origOut := log.Writer()
+	log.SetOutput(&logBuf)
+	t.Cleanup(func() { log.SetOutput(origOut) })
+
+	// 1. Simulated Entra ID failure echoing client_secret.
+	entraErrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		httpx.WriteJSON(w, http.StatusUnauthorized, map[string]string{
+			"error":             "invalid_client",
+			"error_description": "AADSTS7000215: Invalid client secret " + clientSecret,
+		})
+	}))
+	defer entraErrSrv.Close()
+
+	bcErr := &Client{
+		baseURL:         "https://api-qas.bemol.com.br/besearch/v1",
+		tenantID:        "tenant-1",
+		scope:           "api://scope/.default",
+		clientID:        "cid-1",
+		clientSecret:    clientSecret,
+		subscriptionKey: subKey,
+		tokenEndpoint:   entraErrSrv.URL,
+		httpClient:      &http.Client{Timeout: 2 * time.Second},
+		rateWindow:      make(map[string][]time.Time),
+	}
+	probeErr := bcErr.Probe(context.Background())
+	probeErrJSON, _ := json.Marshal(probeErr)
+	if strings.Contains(string(probeErrJSON), clientSecret) {
+		t.Fatalf("client_secret leaked in Probe error JSON: %s", string(probeErrJSON))
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/besearch/v1/saude", nil)
+	rr := httptest.NewRecorder()
+	bcErr.HandleProxy(rr, req)
+	if strings.Contains(rr.Body.String(), clientSecret) {
+		t.Fatalf("client_secret leaked in HandleProxy response: %s", rr.Body.String())
+	}
+
+	// 2. Valid Entra token + APIM 502 error echoing access_token and subscription_key.
+	tokenOKSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		httpx.WriteJSON(w, http.StatusOK, map[string]interface{}{
+			"access_token": accessTok,
+			"expires_in":   3600,
+			"token_type":   "Bearer",
+		})
+	}))
+	defer tokenOKSrv.Close()
+
+	apimEchoSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		httpx.WriteJSON(w, http.StatusBadGateway, map[string]string{
+			"error": "upstream echoed token=" + accessTok + " key=" + subKey + " secret=" + clientSecret,
+		})
+	}))
+	defer apimEchoSrv.Close()
+
+	bc := &Client{
+		baseURL:         apimEchoSrv.URL + "/v1",
+		tenantID:        "tenant-1",
+		scope:           "api://scope/.default",
+		clientID:        "cid-1",
+		clientSecret:    clientSecret,
+		subscriptionKey: subKey,
+		tokenEndpoint:   tokenOKSrv.URL,
+		httpClient:      &http.Client{Timeout: 2 * time.Second},
+		rateWindow:      make(map[string][]time.Time),
+	}
+
+	probe := bc.Probe(context.Background())
+	probeJSON, _ := json.Marshal(probe)
+	snapJSON, _ := json.Marshal(bc.StatusSnapshot())
+	recentJSON, _ := json.Marshal(bc.RecentLogs())
+
+	req = httptest.NewRequest(http.MethodGet, "/besearch/v1/buscar-texto?q=tv", nil)
+	rr = httptest.NewRecorder()
+	bc.HandleProxy(rr, req)
+
+	sources := map[string]string{
+		"probe":       string(probeJSON),
+		"snapshot":    string(snapJSON),
+		"recent_logs": string(recentJSON),
+		"proxy_body":  rr.Body.String(),
+		"std_log":     logBuf.String(),
+	}
+	secrets := []string{clientSecret, subKey, accessTok}
+	for name, content := range sources {
+		for _, sec := range secrets {
+			if strings.Contains(content, sec) {
+				t.Fatalf("secret %q leaked in %s: %s", sec, name, content)
+			}
+		}
 	}
 }

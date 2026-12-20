@@ -13,8 +13,8 @@ import (
 func (h *Handler) HandleWeightsConfigs(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
-		// Return current active weights config
-		h.cfgStore.HandleConfigWeights(w, r)
+		// Return current active weights config without overwriting Admin CORS headers.
+		h.cfgStore.WriteConfigWeights(w, r)
 	case http.MethodPost:
 		// Save/activate new weights config JSON
 		if h.fs == nil {

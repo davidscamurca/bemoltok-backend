@@ -106,7 +106,9 @@ func newDegradedContractDeps(t *testing.T, authRequired bool, adminToken string)
 	eventsSvc := events.NewService(nil, indexStore, affinity, authSvc)
 	socialSvc := social.NewService(nil, nil, accounts, authSvc)
 	rankerEng := ranker.NewEngine(indexStore, cfgStore, merchEng, affinity, accounts, nil, eventsSvc, true)
+	rankerEng.SetAuthPolicy(authSvc, false)
 	profileHandler := profile.NewHandler(accounts, affinity, indexStore, nil, nil, "")
+	profileHandler.SetClientIDPolicy(authSvc, false)
 	feedHandler := feed.NewHandler(rankerEng, cfgStore, socialSvc, accounts, indexStore, nil, true)
 	catalogHandler := catalog.NewHandler(nil)
 	adminHandler := admin.NewHandler(nil, dir, adminToken, indexStore, nil, true, nil, affinity, rankerEng, cfgStore, merchEng)
@@ -129,7 +131,9 @@ func newDegradedContractDeps(t *testing.T, authRequired bool, adminToken string)
 func TestLoadEnvConfigDefaults(t *testing.T) {
 	for _, k := range []string{
 		"PORT", "ARTIFACTS_DIR", "AUTH_REQUIRED", "ALLOWED_EMAIL_DOMAIN",
-		"ADMIN_TOKEN", "DIRECTORY_FILE", "DIRECTORY_HMAC_SECRET",
+		"ADMIN_TOKEN", "ADMIN_ALLOWED_ORIGINS", "ALLOW_LOCALHOST_CORS",
+		"TRUSTED_PROXY_HOPS", "ALLOW_SELF_DECLARED_CLIENT_ID",
+		"DIRECTORY_FILE", "DIRECTORY_HMAC_SECRET",
 		"FILTER_VTEX_STOCK", "UGC_BUCKET", "UGC_SIGNER_SA",
 	} {
 		t.Setenv(k, "")
@@ -147,6 +151,18 @@ func TestLoadEnvConfigDefaults(t *testing.T) {
 	if cfg.AuthRequired {
 		t.Errorf("AuthRequired=true, want false")
 	}
+	if cfg.AllowLocalhostCORS {
+		t.Errorf("AllowLocalhostCORS=true, want false")
+	}
+	if cfg.TrustedProxyHops != 1 {
+		t.Errorf("TrustedProxyHops=%d, want 1", cfg.TrustedProxyHops)
+	}
+	if cfg.AllowSelfDeclaredClientID {
+		t.Errorf("AllowSelfDeclaredClientID=true, want false")
+	}
+	if len(cfg.AdminAllowedOrigins) != 2 {
+		t.Errorf("AdminAllowedOrigins=%v, want 2 HTTPS defaults", cfg.AdminAllowedOrigins)
+	}
 	if !cfg.FilterVTEXStock {
 		t.Errorf("FilterVTEXStock=false, want true")
 	}
@@ -157,6 +173,10 @@ func TestLoadEnvConfigDefaults(t *testing.T) {
 	t.Setenv("ARTIFACTS_DIR", "/custom/dir")
 	t.Setenv("FILTER_VTEX_STOCK", "false")
 	t.Setenv("AUTH_REQUIRED", "true")
+	t.Setenv("ALLOW_LOCALHOST_CORS", "true")
+	t.Setenv("TRUSTED_PROXY_HOPS", "2")
+	t.Setenv("ALLOW_SELF_DECLARED_CLIENT_ID", "true")
+	t.Setenv("ADMIN_ALLOWED_ORIGINS", "https://admin.bemol.com.br")
 	cfg = LoadEnvConfig()
 	if cfg.DirectoryFile != "/custom/dir/email_cli.hashed.csv" {
 		t.Errorf("DirectoryFile=%q, want /custom/dir/email_cli.hashed.csv", cfg.DirectoryFile)
@@ -166,6 +186,12 @@ func TestLoadEnvConfigDefaults(t *testing.T) {
 	}
 	if !cfg.AuthRequired {
 		t.Errorf("AuthRequired=false, want true")
+	}
+	if !cfg.AllowLocalhostCORS || cfg.TrustedProxyHops != 2 || !cfg.AllowSelfDeclaredClientID {
+		t.Errorf("unexpected security overrides: %+v", cfg)
+	}
+	if len(cfg.AdminAllowedOrigins) != 1 || cfg.AdminAllowedOrigins[0] != "https://admin.bemol.com.br" {
+		t.Errorf("AdminAllowedOrigins=%v, want [https://admin.bemol.com.br]", cfg.AdminAllowedOrigins)
 	}
 }
 
@@ -313,13 +339,44 @@ func TestRoutesContractAdminReloadDisabled(t *testing.T) {
 	}
 }
 
-func TestRoutesContractCORSPreflight(t *testing.T) {
+func TestRoutesContractCORSPreflightAndSecurityHeaders(t *testing.T) {
+	t.Setenv("ADMIN_ALLOWED_ORIGINS", "")
+	t.Setenv("ALLOW_LOCALHOST_CORS", "")
+
 	deps := newDegradedContractDeps(t, false, "test-admin-secret")
 	mux := buildMux(deps)
 
-	corsRoutes := []string{
-		"/config/weights",
-		"/config/recommender",
+	// Global defensive security headers must be present on all routes.
+	for _, path := range []string{"/health", "/config/recommender", "/admin/recommender/configs"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+			t.Errorf("GET %s: X-Content-Type-Options=%q, want nosniff", path, got)
+		}
+		if got := rec.Header().Get("X-Frame-Options"); got != "DENY" {
+			t.Errorf("GET %s: X-Frame-Options=%q, want DENY", path, got)
+		}
+		if got := rec.Header().Get("Referrer-Policy"); got != "no-referrer" {
+			t.Errorf("GET %s: Referrer-Policy=%q, want no-referrer", path, got)
+		}
+	}
+
+	// Public config routes preserve Access-Control-Allow-Origin: *.
+	for _, path := range []string{"/config/weights", "/config/recommender"} {
+		req := httptest.NewRequest(http.MethodOptions, path, nil)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNoContent {
+			t.Errorf("OPTIONS %s: got %d, want 204", path, rec.Code)
+		}
+		if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "*" {
+			t.Errorf("OPTIONS %s: Access-Control-Allow-Origin=%q, want *", path, got)
+		}
+	}
+
+	// Admin routes enforce explicit HTTPS allowlist (Vary: Origin; localhost blocked in prod default).
+	adminCORSRoutes := []string{
 		"/admin/auth/request-code",
 		"/admin/auth/verify-code",
 		"/admin/recommender/configs",
@@ -336,16 +393,44 @@ func TestRoutesContractCORSPreflight(t *testing.T) {
 		"/admin/diagnostics/integrations",
 		"/admin/diagnostics/besearch-probe",
 	}
-	for _, path := range corsRoutes {
+	const allowedOrigin = "https://bemoltok-admin-dev.web.app"
+	for _, path := range adminCORSRoutes {
+		// Allowed production HTTPS origin
 		req := httptest.NewRequest(http.MethodOptions, path, nil)
+		req.Header.Set("Origin", allowedOrigin)
 		rec := httptest.NewRecorder()
 		mux.ServeHTTP(rec, req)
 		if rec.Code != http.StatusNoContent {
 			t.Errorf("OPTIONS %s: got %d, want 204", path, rec.Code)
 		}
-		if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "*" {
-			t.Errorf("OPTIONS %s: Access-Control-Allow-Origin=%q, want *", path, got)
+		if got := rec.Header().Get("Access-Control-Allow-Origin"); got != allowedOrigin {
+			t.Errorf("OPTIONS %s allowed origin: ACAO=%q, want %q", path, got, allowedOrigin)
 		}
+		if got := rec.Header().Get("Vary"); got != "Origin" {
+			t.Errorf("OPTIONS %s: Vary=%q, want Origin", path, got)
+		}
+
+		// Localhost origin blocked in prod default
+		reqLocal := httptest.NewRequest(http.MethodOptions, path, nil)
+		reqLocal.Header.Set("Origin", "http://localhost:5173")
+		recLocal := httptest.NewRecorder()
+		mux.ServeHTTP(recLocal, reqLocal)
+		if got := recLocal.Header().Get("Access-Control-Allow-Origin"); got != "" {
+			t.Errorf("OPTIONS %s localhost in prod default: ACAO=%q, want empty", path, got)
+		}
+	}
+
+	// GET /admin/weights/configs must NOT overwrite Admin CORS with wildcard *.
+	reqAdminWeights := httptest.NewRequest(http.MethodGet, "/admin/weights/configs", nil)
+	reqAdminWeights.Header.Set("X-Admin-Token", "test-admin-secret")
+	reqAdminWeights.Header.Set("Origin", "https://evil.example.com")
+	recAdminWeights := httptest.NewRecorder()
+	mux.ServeHTTP(recAdminWeights, reqAdminWeights)
+	if recAdminWeights.Code != http.StatusOK {
+		t.Fatalf("GET /admin/weights/configs: got %d, want 200", recAdminWeights.Code)
+	}
+	if got := recAdminWeights.Header().Get("Access-Control-Allow-Origin"); got != "" {
+		t.Fatalf("GET /admin/weights/configs leaked ACAO=%q for disallowed origin", got)
 	}
 }
 

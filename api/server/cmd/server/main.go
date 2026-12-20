@@ -18,6 +18,7 @@ import (
 	"github.com/bemol/bmltok-api/internal/catalog"
 	"github.com/bemol/bmltok-api/internal/events"
 	"github.com/bemol/bmltok-api/internal/feed"
+	"github.com/bemol/bmltok-api/internal/httpx"
 	"github.com/bemol/bmltok-api/internal/media"
 	"github.com/bemol/bmltok-api/internal/merchandising"
 	"github.com/bemol/bmltok-api/internal/profile"
@@ -27,6 +28,7 @@ import (
 
 func main() {
 	cfg := LoadEnvConfig()
+	httpx.SetTrustedProxyHops(cfg.TrustedProxyHops)
 
 	log.Printf("Loading artifacts from %s ...", cfg.ArtifactsDir)
 	t0 := time.Now()
@@ -84,10 +86,12 @@ func main() {
 		mediaStore *media.Store
 	)
 	authCfg := auth.Config{
-		AuthRequired:       cfg.AuthRequired,
-		AllowedEmailDomain: cfg.AllowedEmailDomain,
-		AdminToken:         cfg.AdminToken,
-		HMACSecret:         cfg.DirectoryHMACSecret,
+		AuthRequired:        cfg.AuthRequired,
+		AllowedEmailDomain:  cfg.AllowedEmailDomain,
+		AdminToken:          cfg.AdminToken,
+		HMACSecret:          cfg.DirectoryHMACSecret,
+		AdminAllowedOrigins: cfg.AdminAllowedOrigins,
+		AllowLocalhostCORS:  cfg.AllowLocalhostCORS,
 	}
 	if fbInit, err := initFirebase(context.Background()); err != nil {
 		if cfg.AuthRequired {
@@ -129,10 +133,12 @@ func main() {
 	affinity := profile.NewAffinityStore(fsClient, profile.DefaultMaxCachedUsers)
 	eventsSvc := events.NewService(fsClient, indexStore, affinity, authSvc)
 	rankerEng := ranker.NewEngine(indexStore, cfgStore, merchEng, affinity, accounts, vtexCli, eventsSvc, cfg.FilterVTEXStock)
+	rankerEng.SetAuthPolicy(authSvc, cfg.AllowSelfDeclaredClientID)
 	if fb != nil {
 		rankerEng.StartStatsRefresh()
 	}
 	profileHandler := profile.NewHandler(accounts, affinity, indexStore, mediaStore, directory, cfg.DirectoryHMACSecret)
+	profileHandler.SetClientIDPolicy(authSvc, cfg.AllowSelfDeclaredClientID)
 	feedHandler := feed.NewHandler(rankerEng, cfgStore, socialSvc, accounts, indexStore, vtexCli, cfg.FilterVTEXStock)
 	catalogHandler := catalog.NewHandler(vtexCli)
 	adminHandler := admin.NewHandler(

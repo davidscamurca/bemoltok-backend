@@ -4,14 +4,18 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/bemol/bmltok-api/internal/auth"
+	"github.com/bemol/bmltok-api/internal/besearch"
 	"github.com/bemol/bmltok-api/internal/catalog"
+	"github.com/bemol/bmltok-api/internal/httpx"
 	"github.com/bemol/bmltok-api/internal/merchandising"
 	"github.com/bemol/bmltok-api/internal/profile"
 	"github.com/bemol/bmltok-api/internal/ranker"
@@ -297,5 +301,108 @@ func TestHandlePilotMetricsDegraded(t *testing.T) {
 	}
 	if resp.SampledEvents != 0 || len(resp.TopProducts) != 0 {
 		t.Fatalf("unexpected degraded pilot metrics: %+v", resp)
+	}
+}
+
+func TestActivateAndRollbackRejectOversizedBody(t *testing.T) {
+	cfgStore := ranker.NewConfigStore(nil, 0.7)
+	h := NewHandler(nil, "", "tok", nil, nil, false, nil, nil, nil, cfgStore, nil)
+
+	huge := `{"change_reason":"` + strings.Repeat("a", httpx.MaxRequestBody+32) + `"}`
+	for _, action := range []string{"activate", "rollback"} {
+		// > 1 MiB must be rejected with 413 Request Entity Too Large
+		req := httptest.NewRequest(http.MethodPost, "/admin/recommender/configs/cfg_1/"+action, strings.NewReader(huge))
+		rr := httptest.NewRecorder()
+		h.HandleRecommenderConfigsSub(rr, req)
+		if rr.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("%s oversized body: got %d, want 413 (body=%s)", action, rr.Code, rr.Body.String())
+		}
+
+		// Empty body is valid and proceeds to 503 (firestore unavailable)
+		reqEmpty := httptest.NewRequest(http.MethodPost, "/admin/recommender/configs/cfg_1/"+action, nil)
+		rrEmpty := httptest.NewRecorder()
+		h.HandleRecommenderConfigsSub(rrEmpty, reqEmpty)
+		if rrEmpty.Code != http.StatusServiceUnavailable {
+			t.Fatalf("%s empty body: got %d, want 503 (body=%s)", action, rrEmpty.Code, rrEmpty.Body.String())
+		}
+	}
+}
+
+func TestAdminDiagnosticsAndReloadNeverLeakSecrets(t *testing.T) {
+	const (
+		adminTok   = "adm-secret-token-111"
+		vtexTok    = "vtex-app-token-222"
+		sgKey      = "SG.sendgrid-secret-333"
+		hmacSecret = "dir-hmac-secret-444"
+		bsSecret   = "besearch-client-secret-555"
+		bsSubKey   = "besearch-sub-key-666"
+	)
+
+	var logBuf bytes.Buffer
+	origOut := log.Writer()
+	log.SetOutput(&logBuf)
+	t.Cleanup(func() { log.SetOutput(origOut) })
+
+	t.Setenv("ADMIN_TOKEN", adminTok)
+	t.Setenv("VTEX_APP_KEY", "vtex-key-public")
+	t.Setenv("VTEX_APP_TOKEN", vtexTok)
+	t.Setenv("SENDGRID_API_KEY", sgKey)
+	t.Setenv("DIRECTORY_HMAC_SECRET", hmacSecret)
+	t.Setenv("BESEARCH_BASE_URL", "http://127.0.0.1:1/besearch/v1")
+	t.Setenv("BESEARCH_TENANT_ID", "tenant-x")
+	t.Setenv("BESEARCH_SCOPE", "api://besearch/.default")
+	t.Setenv("BESEARCH_CLIENT_ID", "cid-x")
+	t.Setenv("BESEARCH_CLIENT_SECRET", bsSecret)
+	t.Setenv("BESEARCH_SUBSCRIPTION_KEY", bsSubKey)
+
+	idx := newTestMerchIndex()
+	indexStore := catalog.NewIndexStore(idx)
+	cfgStore := ranker.NewConfigStore(nil, idx.Alpha)
+	vtexCli := catalog.NewVTEXClient("bemol.vtexcommercestable.com.br", "vtex-key-public", vtexTok, nil)
+	bsCli := besearch.NewClientFromEnv()
+	rankerEng := ranker.NewEngine(indexStore, cfgStore, nil, nil, nil, vtexCli, nil, true)
+	h := NewHandler(nil, "/nonexistent-dir", adminTok, indexStore, vtexCli, true, bsCli, profile.NewAffinityStore(nil, 10), rankerEng, cfgStore, merchandising.NewEngine(idx))
+
+	// 1. GET /admin/diagnostics/integrations
+	rrDiag := httptest.NewRecorder()
+	h.HandleDiagnosticsIntegrations(rrDiag, httptest.NewRequest(http.MethodGet, "/admin/diagnostics/integrations", nil))
+	if rrDiag.Code != http.StatusOK {
+		t.Fatalf("diagnostics: got %d", rrDiag.Code)
+	}
+
+	// 2. POST /admin/reload failure
+	rrReload := httptest.NewRecorder()
+	reqReload := httptest.NewRequest(http.MethodPost, "/admin/reload", nil)
+	reqReload.Header.Set("X-Admin-Token", adminTok)
+	h.HandleReload(rrReload, reqReload)
+	if rrReload.Code != http.StatusInternalServerError {
+		t.Fatalf("reload nonexistent dir: got %d, want 500", rrReload.Code)
+	}
+
+	// 3. Simulated VTEX error against local loopback TLS server (no external network) must not leak VTEX_APP_TOKEN
+	vtexErrSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer vtexErrSrv.Close()
+	vtexErrCli := catalog.NewVTEXClient(strings.TrimPrefix(vtexErrSrv.URL, "https://"), "vtex-key-public", vtexTok, vtexErrSrv.Client())
+	_, _, vtexErr := vtexErrCli.ResolveSKU("P1")
+	vtexErrStr := ""
+	if vtexErr != nil {
+		vtexErrStr = vtexErr.Error()
+	}
+
+	secrets := []string{adminTok, vtexTok, sgKey, hmacSecret, bsSecret, bsSubKey}
+	surfaces := map[string]string{
+		"diagnostics": rrDiag.Body.String(),
+		"reload":      rrReload.Body.String(),
+		"vtex":        vtexErrStr,
+		"std_log":     logBuf.String(),
+	}
+	for name, body := range surfaces {
+		for _, sec := range secrets {
+			if strings.Contains(body, sec) {
+				t.Fatalf("secret %q leaked in %s: %s", sec, name, body)
+			}
+		}
 	}
 }

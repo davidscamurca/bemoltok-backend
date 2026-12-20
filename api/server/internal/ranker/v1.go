@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/bemol/bmltok-api/internal/auth"
 	"github.com/bemol/bmltok-api/internal/catalog"
 	"github.com/bemol/bmltok-api/internal/events"
 	"github.com/bemol/bmltok-api/internal/merchandising"
@@ -45,16 +46,24 @@ type Engine struct {
 	merch           *merchandising.Engine
 	affinity        *profile.AffinityStore
 	accounts        *profile.AccountStore
-	vtex            *catalog.VTEXClient
-	events          *events.Service
-	filterVTEXStock bool
-	workers         int
+	vtex                      *catalog.VTEXClient
+	events                    *events.Service
+	authSvc                   *auth.Service
+	allowSelfDeclaredClientID bool
+	filterVTEXStock           bool
+	workers                   int
 
 	statsMu          sync.RWMutex
 	productStats     map[string]events.ProductStats
 	ucbScores        []float32
 	totalImpressions int64
 	statsUpdatedAt   time.Time
+}
+
+// SetAuthPolicy configures anti-IDOR checks on GET /recommend/{client_id}.
+func (e *Engine) SetAuthPolicy(authSvc *auth.Service, allowSelfDeclaredClientID bool) {
+	e.authSvc = authSvc
+	e.allowSelfDeclaredClientID = allowSelfDeclaredClientID
 }
 
 // NewEngine constructs a ranker Engine. Optional collaborators (merch, affinity,
