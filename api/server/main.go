@@ -24,6 +24,7 @@ import (
 	"github.com/bemol/bmltok-api/internal/catalog"
 	"github.com/bemol/bmltok-api/internal/httpx"
 	"github.com/bemol/bmltok-api/internal/media"
+	"github.com/bemol/bmltok-api/internal/merchandising"
 )
 
 // ── Constants ─────────────────────────────────────────────────────────────────
@@ -179,7 +180,7 @@ type Server struct {
 	profiles *UserProfileStore
 
 	// v2 merchandising rules engine (inverted index + pre-compiled vectors)
-	merch *MerchandisingEngine
+	merch *merchandising.Engine
 }
 
 // ── Scored + min-heap ─────────────────────────────────────────────────────────
@@ -1216,7 +1217,7 @@ func main() {
 		filterVtexStock:     os.Getenv("FILTER_VTEX_STOCK") != "false",
 	}
 	srv.profiles = NewUserProfileStore(nil, defaultMaxCachedUsers)
-	srv.merch = NewMerchandisingEngine(idx)
+	srv.merch = merchandising.NewEngine(idx)
 
 	// Email→ID_CLIENTE directory (hashed artifact). Optional: absence just
 	// disables auto-link. Path defaults to <artifacts>/email_cli.hashed.csv.

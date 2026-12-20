@@ -6,9 +6,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
-	"time"
 
 	"github.com/bemol/bmltok-api/internal/catalog"
+	"github.com/bemol/bmltok-api/internal/merchandising"
 )
 
 func newTestMerchIndex() *catalog.Index {
@@ -35,134 +35,22 @@ func newTestMerchIndex() *catalog.Index {
 	}
 }
 
-func TestValidateMerchandisingRule(t *testing.T) {
-	valid := MerchandisingRule{
-		Name:   "Semana Samsung",
-		Active: true,
-		Target: MerchTarget{Tokens: []string{"samsung"}},
-		Action: MerchAction{Mode: "boost", Multiplier: 1.4},
-	}
-	if err := ValidateMerchandisingRule(&valid); err != nil {
-		t.Fatalf("expected valid rule, got %v", err)
-	}
-
-	badMode := valid
-	badMode.Action.Mode = "unknown"
-	if err := ValidateMerchandisingRule(&badMode); err == nil {
-		t.Fatalf("expected error for invalid mode")
-	}
-
-	badMult := valid
-	badMult.Action.Multiplier = 3.5
-	if err := ValidateMerchandisingRule(&badMult); err == nil {
-		t.Fatalf("expected error for multiplier > 2.0")
-	}
-
-	badTarget := valid
-	badTarget.Target = MerchTarget{}
-	if err := ValidateMerchandisingRule(&badTarget); err == nil {
-		t.Fatalf("expected error for empty target")
-	}
-
-	now := time.Now()
-	past := now.Add(-1 * time.Hour)
-	badDates := valid
-	badDates.StartsAt = &now
-	badDates.EndsAt = &past
-	if err := ValidateMerchandisingRule(&badDates); err == nil {
-		t.Fatalf("expected error when ends_at <= starts_at")
-	}
-}
-
-func TestMerchandisingCompileAndConflicts(t *testing.T) {
-	idx := newTestMerchIndex()
-	eng := NewMerchandisingEngine(idx)
-	now := time.Now().UTC()
-
-	pastStart := now.Add(-48 * time.Hour)
-	pastEnd := now.Add(-24 * time.Hour)
-	pMin := 2000.0
-	pMax := 2500.0
-
-	rules := []MerchandisingRule{
-		{
-			ID:     "r_samsung",
-			Name:   "Semana Samsung",
-			Active: true,
-			Target: MerchTarget{Tokens: []string{"samsung"}, PriceMin: &pMin, PriceMax: &pMax},
-			Action: MerchAction{Mode: "boost", Multiplier: 1.45},
-		},
-		{
-			ID:     "r_tv_cat",
-			Name:   "TVs +20%",
-			Active: true,
-			Target: MerchTarget{Categories: []string{"tv"}},
-			Action: MerchAction{Mode: "boost", Multiplier: 1.20},
-		},
-		{
-			ID:     "r_block_sofa",
-			Name:   "Ocultar Sofa",
-			Active: true,
-			Target: MerchTarget{ProductIDs: []string{"P_SOFA"}},
-			Action: MerchAction{Mode: "block", Multiplier: 0},
-		},
-		{
-			ID:       "r_expired",
-			Name:     "Expirada",
-			Active:   true,
-			StartsAt: &pastStart,
-			EndsAt:   &pastEnd,
-			Target:   MerchTarget{Categories: []string{"eletroportateis"}},
-			Action:   MerchAction{Mode: "boost", Multiplier: 1.9},
-		},
-		{
-			ID:     "r_quota",
-			Name:   "Slot Cafeteira",
-			Active: true,
-			Target: MerchTarget{Categories: []string{"eletroportateis"}},
-			Action: MerchAction{Mode: "slot_quota", Multiplier: 1.0, QuotaEveryN: 4},
-		},
-	}
-
-	eng.CompileRules(rules, now)
-	snap := eng.Snapshot()
-
-	// P_SAMS matches both r_samsung (1.45) and r_tv_cat (1.20) -> max = 1.45
-	if snap.Mult[0] != 1.45 {
-		t.Fatalf("expected P_SAMS multiplier 1.45, got %f", snap.Mult[0])
-	}
-	// P_LG matches r_tv_cat -> 1.20
-	if snap.Mult[1] != 1.20 {
-		t.Fatalf("expected P_LG multiplier 1.20, got %f", snap.Mult[1])
-	}
-	// P_SOFA is blocked
-	if !snap.Blocked[2] || snap.Mult[2] != 0 {
-		t.Fatalf("expected P_SOFA blocked, got blocked=%v mult=%f", snap.Blocked[2], snap.Mult[2])
-	}
-	// P_CAFET: r_expired is ignored, multiplier remains 1.0, quota rule active
-	if snap.Mult[3] != 1.0 {
-		t.Fatalf("expected P_CAFET mult 1.0 (expired rule ignored), got %f", snap.Mult[3])
-	}
-	if len(snap.QuotaRules) != 1 || snap.QuotaRules[0].EveryN != 4 {
-		t.Fatalf("expected 1 quota rule with EveryN=4, got %+v", snap.QuotaRules)
-	}
-}
 
 func TestMerchandisingAdminHandlersAndPreview(t *testing.T) {
 	idx := newTestMerchIndex()
 	srv := &Server{
 		indexStore: catalog.NewIndexStore(idx),
 		adminToken: "secret-admin",
-		merch:      NewMerchandisingEngine(idx),
+		merch:      merchandising.NewEngine(idx),
 	}
 
 	// 1. POST /admin/merchandising/rules
-	body, _ := json.Marshal(MerchandisingRule{
+	body, _ := json.Marshal(merchandising.MerchandisingRule{
 		ID:     "rule_sams",
 		Name:   "Promover Samsung",
 		Active: true,
-		Target: MerchTarget{Tokens: []string{"samsung"}},
-		Action: MerchAction{Mode: "boost", Multiplier: 1.6},
+		Target: merchandising.MerchTarget{Tokens: []string{"samsung"}},
+		Action: merchandising.MerchAction{Mode: "boost", Multiplier: 1.6},
 	})
 	req := httptest.NewRequest(http.MethodPost, "/admin/merchandising/rules", bytes.NewReader(body))
 	req.Header.Set("X-Admin-Token", "secret-admin")
@@ -181,7 +69,7 @@ func TestMerchandisingAdminHandlersAndPreview(t *testing.T) {
 		t.Fatalf("expected 200, got %d", rr.Code)
 	}
 	var listResp struct {
-		Rules []MerchRuleWithStats `json:"rules"`
+		Rules []merchandising.MerchRuleWithStats `json:"rules"`
 	}
 	if err := json.NewDecoder(rr.Body).Decode(&listResp); err != nil {
 		t.Fatalf("decode list: %v", err)

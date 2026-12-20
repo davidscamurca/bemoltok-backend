@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 	"github.com/bemol/bmltok-api/internal/catalog"
+	"github.com/bemol/bmltok-api/internal/merchandising"
 )
 
 type RankOptions struct {
@@ -65,7 +66,7 @@ func (srv *Server) recommendV2Internal(
 	uid, clientID string,
 	opts RankOptions,
 	cfgOverride *RecommenderParams,
-	merchOverride *CompiledMerch,
+	merchOverride *merchandising.CompiledMerch,
 ) ([]RankedProduct, error) {
 	if opts.Limit <= 0 {
 		opts.Limit = defaultK
@@ -95,7 +96,7 @@ func (srv *Server) recommendV2Internal(
 		cfg = srv.GetActiveRecommenderConfig().Recommendation.normalizedV2()
 	}
 
-	var merchSnap CompiledMerch
+	var merchSnap merchandising.CompiledMerch
 	if merchOverride != nil {
 		merchSnap = *merchOverride
 	} else if srv.merch != nil {
@@ -339,7 +340,7 @@ func assembleWindowV2(
 	idx *catalog.Index,
 	statsSnap map[string]ProductStats,
 	candidates []candScoredV2,
-	quotaRules []compiledQuotaRule,
+	quotaRules []merchandising.QuotaRule,
 	limit int,
 	cfg RecommenderParams,
 ) []RankedProduct {

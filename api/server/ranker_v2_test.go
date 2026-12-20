@@ -12,6 +12,7 @@ import (
 
 	"github.com/bemol/bmltok-api/internal/auth"
 	"github.com/bemol/bmltok-api/internal/catalog"
+	"github.com/bemol/bmltok-api/internal/merchandising"
 )
 
 func TestRecommendV2NumericalScenario(t *testing.T) {
@@ -62,14 +63,14 @@ func TestRecommendV2NumericalScenario(t *testing.T) {
 		ProductID: "P_LG", Category: "tv", Kind: "view", Value: 1.0, At: now.Format(time.RFC3339),
 	}, nil, "Smart TV LG 55 4K", "", weights)
 
-	merch := NewMerchandisingEngine(idx)
-	merch.CompileRules([]MerchandisingRule{
+	merch := merchandising.NewEngine(idx)
+	merch.CompileRules([]merchandising.MerchandisingRule{
 		{
 			ID:     "semana_samsung",
 			Name:   "Semana Samsung",
 			Active: true,
-			Target: MerchTarget{Tokens: []string{"samsung"}},
-			Action: MerchAction{Mode: "boost", Multiplier: 1.40},
+			Target: merchandising.MerchTarget{Tokens: []string{"samsung"}},
+			Action: merchandising.MerchAction{Mode: "boost", Multiplier: 1.40},
 		},
 	}, now)
 
@@ -118,7 +119,7 @@ func TestRecommendV2ColdStartAndOnboarding(t *testing.T) {
 	srv := &Server{
 		indexStore: catalog.NewIndexStore(idx),
 		profiles: NewUserProfileStore(nil, 100),
-		merch:    NewMerchandisingEngine(idx),
+		merch:    merchandising.NewEngine(idx),
 	}
 
 	// 1. GET /onboarding/categories
@@ -205,7 +206,7 @@ func TestAssembleWindowV2AntiMonotonyAndQuota(t *testing.T) {
 	// Note: normalizedV2 sets ExploreRatio=0.20 if 0; test explicit anti-monotony with 0 explore
 	cfg.ExploreRatio = 0.0
 
-	quotaRules := []compiledQuotaRule{
+	quotaRules := []merchandising.QuotaRule{
 		{RuleID: "q_catB", EveryN: 2, EligibleSet: map[int]struct{}{4: {}}},
 	}
 
@@ -252,7 +253,7 @@ func TestHandleFeedV2MicroWindowAndExclude(t *testing.T) {
 		indexStore:   catalog.NewIndexStore(idx),
 		clientIDCache: map[string]string{"uid_cold": ""}, // no ID_CLIENTE
 		profiles:      NewUserProfileStore(nil, 100),
-		merch:         NewMerchandisingEngine(idx),
+		merch:         merchandising.NewEngine(idx),
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/feed?version=2&limit=2&exclude=P1", nil)

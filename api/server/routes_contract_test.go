@@ -15,6 +15,7 @@ import (
 
 	"github.com/bemol/bmltok-api/internal/auth"
 	"github.com/bemol/bmltok-api/internal/catalog"
+	"github.com/bemol/bmltok-api/internal/merchandising"
 )
 
 func writeFloat32Bin(t *testing.T, path string, vals []float32) {
@@ -96,7 +97,7 @@ func newDegradedContractServer(t *testing.T, authRequired bool) *Server {
 		adminToken:      "test-admin-secret",
 		filterVtexStock: true,
 		profiles:        NewUserProfileStore(nil, defaultMaxCachedUsers),
-		merch:           NewMerchandisingEngine(idx),
+		merch:           merchandising.NewEngine(idx),
 	}
 	srv.SetActiveRecommenderConfig(DefaultRecommenderConfig(idx.Alpha))
 	return srv
