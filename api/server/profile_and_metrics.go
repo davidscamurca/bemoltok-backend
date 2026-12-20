@@ -1,133 +1,16 @@
 package main
 
 import (
-	"fmt"
 	"log"
 	"net/http"
 	"sort"
-	"strings"
 	"time"
 
 	"cloud.google.com/go/firestore"
-	"github.com/google/uuid"
 	"google.golang.org/api/iterator"
 
-	"github.com/bemol/bmltok-api/internal/auth"
 	"github.com/bemol/bmltok-api/internal/catalog"
 )
-
-// ── Profile Edit & Avatar Upload ──────────────────────────────────────────────
-
-type updateProfileRequest struct {
-	DisplayName  *string `json:"display_name,omitempty"`
-	AvatarObject *string `json:"avatar_object,omitempty"`
-}
-
-func (srv *Server) handleUpdateProfile(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost && r.Method != http.MethodPatch && r.Method != http.MethodPut {
-		writeJSON(w, 405, map[string]string{"error": "method not allowed"})
-		return
-	}
-	if srv.fb == nil {
-		writeJSON(w, 503, map[string]string{"error": "auth not configured"})
-		return
-	}
-	uid, ok := auth.UIDFromContext(r.Context())
-	if !ok {
-		writeJSON(w, 401, map[string]string{"error": "authentication required"})
-		return
-	}
-
-	var req updateProfileRequest
-	if !decodeJSONBody(w, r, &req) {
-		return
-	}
-
-	var cleanName *string
-	if req.DisplayName != nil {
-		n := strings.TrimSpace(*req.DisplayName)
-		if len([]rune(n)) > 60 {
-			writeJSON(w, 400, map[string]string{"error": "display_name too long (max 60 chars)"})
-			return
-		}
-		cleanName = &n
-	}
-
-	var cleanAvatar *string
-	if req.AvatarObject != nil {
-		obj := strings.TrimSpace(*req.AvatarObject)
-		expectedPrefix := fmt.Sprintf("avatars/%s/", uid)
-		if obj != "" && !strings.HasPrefix(obj, expectedPrefix) {
-			writeJSON(w, 403, map[string]string{"error": "invalid avatar_object prefix"})
-			return
-		}
-		cleanAvatar = &obj
-	}
-
-	if cleanName == nil && cleanAvatar == nil {
-		writeJSON(w, 400, map[string]string{"error": "nothing to update"})
-		return
-	}
-
-	profile, err := srv.updateUserProfile(r.Context(), uid, cleanName, cleanAvatar)
-	if err != nil {
-		writeJSON(w, 500, map[string]string{"error": "could not update profile: " + err.Error()})
-		return
-	}
-	writeJSON(w, 200, profile)
-}
-
-type avatarUploadURLRequest struct {
-	ContentType string `json:"content_type"`
-}
-
-func (srv *Server) handleAvatarUploadURL(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeJSON(w, 405, map[string]string{"error": "method not allowed"})
-		return
-	}
-	uid, ok := auth.UIDFromContext(r.Context())
-	if !ok {
-		writeJSON(w, 401, map[string]string{"error": "authentication required"})
-		return
-	}
-	if srv.media == nil {
-		writeJSON(w, 503, map[string]string{"error": "media storage not configured"})
-		return
-	}
-
-	var req avatarUploadURLRequest
-	if !decodeJSONBody(w, r, &req) {
-		return
-	}
-	ct := strings.ToLower(strings.TrimSpace(req.ContentType))
-	extMap := map[string]string{
-		"image/jpeg": "jpg",
-		"image/jpg":  "jpg",
-		"image/png":  "png",
-		"image/webp": "webp",
-	}
-	ext, ok := extMap[ct]
-	if !ok {
-		writeJSON(w, 415, map[string]string{"error": "unsupported content_type (use image/jpeg, image/png, image/webp)"})
-		return
-	}
-
-	object := fmt.Sprintf("avatars/%s/%s.%s", uid, uuid.NewString(), ext)
-	putURL, err := srv.media.SignedPutURL(object, ct)
-	if err != nil {
-		log.Printf("avatar: sign put url failed: %v", err)
-		writeJSON(w, 500, map[string]string{"error": "could not create avatar upload url"})
-		return
-	}
-
-	writeJSON(w, 200, map[string]interface{}{
-		"object":       object,
-		"upload_url":   putURL,
-		"content_type": ct,
-		"headers":      map[string]string{"Content-Type": ct},
-	})
-}
 
 // ── Admin Pilot Quantitative Metrics ──────────────────────────────────────────
 

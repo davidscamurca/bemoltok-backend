@@ -33,12 +33,7 @@ func (srv *Server) handleAdminDiagnosticsIntegrations(w http.ResponseWriter, r *
 		vtexStatus["host"] = srv.vtex.Host()
 	}
 
-	cachedProfiles := 0
-	if srv.profiles != nil {
-		srv.profiles.mu.Lock()
-		cachedProfiles = len(srv.profiles.profiles)
-		srv.profiles.mu.Unlock()
-	}
+	cachedProfiles := srv.profiles.CachedCount()
 	activeMerchRules := 0
 	if srv.merch != nil {
 		for _, rule := range srv.merch.ListWithStats() {

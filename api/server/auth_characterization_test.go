@@ -1,58 +1,13 @@
 package main
 
 import (
-	"context"
-	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/hex"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/bemol/bmltok-api/internal/auth"
 )
-
-func TestLoadDirectoryAndTryAutoLink(t *testing.T) {
-	const secret = "test-hmac-secret"
-	emailRaw := "  Alice@Bemol.COM.br "
-
-	mac := hmac.New(sha256.New, []byte(secret))
-	mac.Write([]byte("alice@bemol.com.br"))
-	wantHash := hex.EncodeToString(mac.Sum(nil))
-
-	if got := auth.HmacEmail(secret, emailRaw); got != wantHash {
-		t.Fatalf("HmacEmail=%q, want %q", got, wantHash)
-	}
-
-	dirFile := filepath.Join(t.TempDir(), "email_cli.hashed.csv")
-	content := "\nmalformed-line\n;missing-hash\nmissing-id;\n" + wantHash + ";12345\n"
-	if err := os.WriteFile(dirFile, []byte(content), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	dir, err := loadDirectory(dirFile)
-	if err != nil {
-		t.Fatalf("loadDirectory: %v", err)
-	}
-	if len(dir) != 1 || dir[wantHash] != "12345" {
-		t.Fatalf("unexpected directory map: %+v", dir)
-	}
-	if _, err := loadDirectory(filepath.Join(t.TempDir(), "missing.csv")); err == nil {
-		t.Fatal("expected error for missing directory file")
-	}
-
-	srv := newDegradedContractServer(t, false)
-	if _, ok := srv.tryAutoLink(context.Background(), "u1", "a@bemol.com.br"); ok {
-		t.Fatal("expected tryAutoLink false when directory empty")
-	}
-	srv.directory = map[string]string{wantHash: "MISSING_ID"}
-	srv.directoryHMACSecret = secret
-	if _, ok := srv.tryAutoLink(context.Background(), "u1", emailRaw); ok {
-		t.Fatal("expected tryAutoLink false when client id not in index")
-	}
-}
 
 func TestCreatePostSynchronousValidations(t *testing.T) {
 	// Non-nil &ugcService{} lets handlePosts reach createPost validations before touching GCS/Firestore.

@@ -1,4 +1,4 @@
-package main
+package profile
 
 import (
 	"context"
@@ -7,16 +7,17 @@ import (
 	"strings"
 	"sync"
 	"time"
-	
+
 	"cloud.google.com/go/firestore"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
 	"github.com/bemol/bmltok-api/internal/catalog"
 )
 
 const (
 	userProfilesCollection = "user_profiles"
-	defaultMaxCachedUsers  = 10000
+	DefaultMaxCachedUsers  = 10000
 	maxConsumedRingSize    = 300
 	maxSeenCountsSize      = 300
 )
@@ -133,7 +134,7 @@ type UserAffinityProfile struct {
 	lastAccess time.Time
 }
 
-func newEmptyUserProfile(uid string, now time.Time) *UserAffinityProfile {
+func NewEmptyAffinityProfile(uid string, now time.Time) *UserAffinityProfile {
 	return &UserAffinityProfile{
 		UID:            uid,
 		CategoryScores: make(map[string]TimedScore),
@@ -258,25 +259,36 @@ func (p *UserAffinityProfile) SeenCount(productID string) int {
 	return p.SeenCounts[productID]
 }
 
-type UserProfileStore struct {
+// InteractionSignal carries the subset of interaction fields needed by AffinityStore.
+type InteractionSignal struct {
+	ProductID string
+	Category  string
+	Kind      string
+	Value     float64
+	At        string
+	Name      string
+	Price     *float64
+}
+
+type AffinityStore struct {
 	mu         sync.Mutex
 	profiles   map[string]*UserAffinityProfile
 	maxEntries int
 	fs         *firestore.Client
 }
 
-func NewUserProfileStore(fs *firestore.Client, maxEntries int) *UserProfileStore {
+func NewAffinityStore(fs *firestore.Client, maxEntries int) *AffinityStore {
 	if maxEntries <= 0 {
-		maxEntries = defaultMaxCachedUsers
+		maxEntries = DefaultMaxCachedUsers
 	}
-	return &UserProfileStore{
+	return &AffinityStore{
 		profiles:   make(map[string]*UserAffinityProfile),
 		maxEntries: maxEntries,
 		fs:         fs,
 	}
 }
 
-func (s *UserProfileStore) evictIfNeededLocked() {
+func (s *AffinityStore) evictIfNeededLocked() {
 	if len(s.profiles) < s.maxEntries {
 		return
 	}
@@ -295,7 +307,7 @@ func (s *UserProfileStore) evictIfNeededLocked() {
 	}
 }
 
-func (s *UserProfileStore) GetOrLoad(ctx context.Context, uid string) *UserAffinityProfile {
+func (s *AffinityStore) GetOrLoad(ctx context.Context, uid string) *UserAffinityProfile {
 	now := time.Now().UTC()
 
 	s.mu.Lock()
@@ -323,7 +335,7 @@ func (s *UserProfileStore) GetOrLoad(ctx context.Context, uid string) *UserAffin
 		}
 	}
 	if loaded == nil {
-		loaded = newEmptyUserProfile(uid, now)
+		loaded = NewEmptyAffinityProfile(uid, now)
 	}
 
 	s.mu.Lock()
@@ -340,10 +352,10 @@ func (s *UserProfileStore) GetOrLoad(ctx context.Context, uid string) *UserAffin
 	return cp
 }
 
-func (s *UserProfileStore) ApplyEvent(
+func (s *AffinityStore) ApplyEvent(
 	ctx context.Context,
 	uid string,
-	ev EventInput,
+	ev InteractionSignal,
 	productEmb []float32,
 	productName, productBrand string,
 	weights EventWeights,
@@ -367,7 +379,7 @@ func (s *UserProfileStore) ApplyEvent(
 	p, ok := s.profiles[uid]
 	if !ok {
 		s.evictIfNeededLocked()
-		p = newEmptyUserProfile(uid, now)
+		p = NewEmptyAffinityProfile(uid, now)
 		s.profiles[uid] = p
 	}
 	p.ensureMaps()
@@ -458,7 +470,7 @@ func (s *UserProfileStore) ApplyEvent(
 	}
 }
 
-func (s *UserProfileStore) FlushDirty(ctx context.Context) int {
+func (s *AffinityStore) FlushDirty(ctx context.Context) int {
 	if s.fs == nil {
 		return 0
 	}
@@ -488,7 +500,7 @@ func (s *UserProfileStore) FlushDirty(ctx context.Context) int {
 	return flushed
 }
 
-func (s *UserProfileStore) SetInterests(
+func (s *AffinityStore) SetInterests(
 	ctx context.Context,
 	uid string,
 	categories []string,
@@ -506,7 +518,7 @@ func (s *UserProfileStore) SetInterests(
 	p, ok := s.profiles[uid]
 	if !ok {
 		s.evictIfNeededLocked()
-		p = newEmptyUserProfile(uid, now)
+		p = NewEmptyAffinityProfile(uid, now)
 		s.profiles[uid] = p
 	}
 	p.ensureMaps()
@@ -553,7 +565,7 @@ func (s *UserProfileStore) SetInterests(
 	return cp
 }
 
-func (s *UserProfileStore) StartDirtyFlushWorker(ctx context.Context, interval time.Duration) {
+func (s *AffinityStore) StartDirtyFlushWorker(ctx context.Context, interval time.Duration) {
 	if s.fs == nil || interval <= 0 {
 		return
 	}
@@ -569,4 +581,15 @@ func (s *UserProfileStore) StartDirtyFlushWorker(ctx context.Context, interval t
 			}
 		}
 	}()
+}
+
+// CachedCount returns the number of affinity profiles currently resident in RAM.
+func (s *AffinityStore) CachedCount() int {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	n := len(s.profiles)
+	s.mu.Unlock()
+	return n
 }

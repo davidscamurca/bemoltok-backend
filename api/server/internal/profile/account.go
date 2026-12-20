@@ -1,20 +1,25 @@
-package main
+package profile
 
 import (
 	"context"
 	"errors"
+	"strings"
+	"sync"
 	"time"
 
 	"cloud.google.com/go/firestore"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
+	"github.com/bemol/bmltok-api/internal/media"
 )
 
-const usersCollection = "users"
+// UsersCollection is the Firestore collection holding UserProfile documents.
+const UsersCollection = "users"
 
-// errNoClientLink means the user has authenticated but not yet linked a Bemol
+// ErrNoClientLink means the user has authenticated but not yet linked a Bemol
 // ID_CLIENTE, so recommendations cannot be resolved.
-var errNoClientLink = errors.New("no bemolClientId linked")
+var ErrNoClientLink = errors.New("no bemolClientId linked")
 
 // UserProfile is the users/{uid} document. JSON tags drive the /me response;
 // firestore tags drive persistence.
@@ -32,17 +37,78 @@ type UserProfile struct {
 	LastSeenAt         time.Time `json:"last_seen_at"           firestore:"lastSeenAt"`
 }
 
-func (srv *Server) hydrateAvatarURL(p *UserProfile) {
-	if p == nil || p.AvatarObject == "" || srv.media == nil {
+// AuthorDisplayLabel returns a short public display label derived from email.
+func AuthorDisplayLabel(email string) string {
+	e := strings.TrimSpace(email)
+	if e == "" {
+		return "Utilizador"
+	}
+	at := strings.Index(e, "@")
+	if at > 0 {
+		return e[:at]
+	}
+	return e
+}
+
+
+// AccountStore encapsulates users/{uid} persistence, avatar URL hydration and
+// the in-memory uid -> bemolClientId cache.
+type AccountStore struct {
+	fs            *firestore.Client
+	media         *media.Store
+	clientIDMu    sync.RWMutex
+	clientIDCache map[string]string
+}
+
+// NewAccountStore constructs an AccountStore. fs and media may be nil in degraded mode.
+func NewAccountStore(fs *firestore.Client, mediaStore *media.Store) *AccountStore {
+	return &AccountStore{
+		fs:            fs,
+		media:         mediaStore,
+		clientIDCache: make(map[string]string),
+	}
+}
+
+// Firestore returns the underlying Firestore client (may be nil in degraded mode).
+func (s *AccountStore) Firestore() *firestore.Client {
+	if s == nil {
+		return nil
+	}
+	return s.fs
+}
+
+// HydrateAvatarURL populates p.AvatarURL with a signed GET URL when available.
+func (s *AccountStore) HydrateAvatarURL(p *UserProfile) {
+	if p == nil || p.AvatarObject == "" || s == nil || s.media == nil {
 		return
 	}
-	if u, err := srv.media.SignedGetURL(p.AvatarObject); err == nil {
+	if u, err := s.media.SignedGetURL(p.AvatarObject); err == nil {
 		p.AvatarURL = u
 	}
 }
 
-func (srv *Server) updateUserProfile(ctx context.Context, uid string, displayName *string, avatarObject *string) (*UserProfile, error) {
-	doc := srv.fb.Firestore.Collection(usersCollection).Doc(uid)
+// GetUserDoc reads users/{uid}. Returns (nil, false, nil) when not found or fs == nil.
+func (s *AccountStore) GetUserDoc(ctx context.Context, uid string) (*UserProfile, bool, error) {
+	if s == nil || s.fs == nil || uid == "" {
+		return nil, false, nil
+	}
+	snap, err := s.fs.Collection(UsersCollection).Doc(uid).Get(ctx)
+	if err != nil {
+		if status.Code(err) == codes.NotFound {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	var u UserProfile
+	if err := snap.DataTo(&u); err != nil {
+		return nil, true, err
+	}
+	u.UID = uid
+	return &u, true, nil
+}
+
+func (s *AccountStore) UpdateProfile(ctx context.Context, uid string, displayName *string, avatarObject *string) (*UserProfile, error) {
+	doc := s.fs.Collection(UsersCollection).Doc(uid)
 	updates := map[string]interface{}{
 		"lastSeenAt": time.Now().UTC(),
 	}
@@ -64,14 +130,14 @@ func (srv *Server) updateUserProfile(ctx context.Context, uid string, displayNam
 		return nil, err
 	}
 	profile.UID = uid
-	srv.hydrateAvatarURL(&profile)
+	s.HydrateAvatarURL(&profile)
 	return &profile, nil
 }
 
 // getOrCreateUser loads users/{uid}, creating it on first sign-in and bumping
 // lastSeenAt on subsequent calls.
-func (srv *Server) getOrCreateUser(ctx context.Context, uid, email string) (*UserProfile, error) {
-	doc := srv.fb.Firestore.Collection(usersCollection).Doc(uid)
+func (s *AccountStore) GetOrCreateUser(ctx context.Context, uid, email string) (*UserProfile, error) {
+	doc := s.fs.Collection(UsersCollection).Doc(uid)
 	snap, err := doc.Get(ctx)
 	now := time.Now().UTC()
 
@@ -106,14 +172,14 @@ func (srv *Server) getOrCreateUser(ctx context.Context, uid, email string) (*Use
 		"email":      profile.Email,
 	}, firestore.MergeAll)
 
-	srv.cacheClientID(uid, profile.BemolClientID)
+	s.CacheClientID(uid, profile.BemolClientID)
 	return &profile, nil
 }
 
 // setClientID links a Bemol ID_CLIENTE to the user. verified marks whether the
 // link came from the authoritative directory (future) vs. self-declared (now).
-func (srv *Server) setClientID(ctx context.Context, uid, clientID string, verified bool) (*UserProfile, error) {
-	doc := srv.fb.Firestore.Collection(usersCollection).Doc(uid)
+func (s *AccountStore) SetClientID(ctx context.Context, uid, clientID string, verified bool) (*UserProfile, error) {
+	doc := s.fs.Collection(UsersCollection).Doc(uid)
 	_, err := doc.Set(ctx, map[string]interface{}{
 		"bemolClientId":    clientID,
 		"clientIdVerified": verified,
@@ -121,7 +187,7 @@ func (srv *Server) setClientID(ctx context.Context, uid, clientID string, verifi
 	if err != nil {
 		return nil, err
 	}
-	srv.cacheClientID(uid, clientID)
+	s.CacheClientID(uid, clientID)
 
 	snap, err := doc.Get(ctx)
 	if err != nil {
@@ -137,22 +203,22 @@ func (srv *Server) setClientID(ctx context.Context, uid, clientID string, verifi
 
 // resolveClientID maps a Firebase uid to its linked Bemol ID_CLIENTE, using an
 // in-memory cache to avoid a Firestore read on every /recommend call.
-// Returns errNoClientLink when the user has not linked a client id yet.
-func (srv *Server) resolveClientID(ctx context.Context, uid string) (string, error) {
-	srv.clientIDMu.RLock()
-	cid, ok := srv.clientIDCache[uid]
-	srv.clientIDMu.RUnlock()
+// Returns ErrNoClientLink when the user has not linked a client id yet.
+func (s *AccountStore) ResolveClientID(ctx context.Context, uid string) (string, error) {
+	s.clientIDMu.RLock()
+	cid, ok := s.clientIDCache[uid]
+	s.clientIDMu.RUnlock()
 	if ok {
 		if cid == "" {
-			return "", errNoClientLink
+			return "", ErrNoClientLink
 		}
 		return cid, nil
 	}
 
-	snap, err := srv.fb.Firestore.Collection(usersCollection).Doc(uid).Get(ctx)
+	snap, err := s.fs.Collection(UsersCollection).Doc(uid).Get(ctx)
 	if err != nil {
 		if status.Code(err) == codes.NotFound {
-			return "", errNoClientLink
+			return "", ErrNoClientLink
 		}
 		return "", err
 	}
@@ -160,18 +226,18 @@ func (srv *Server) resolveClientID(ctx context.Context, uid string) (string, err
 	if err := snap.DataTo(&profile); err != nil {
 		return "", err
 	}
-	srv.cacheClientID(uid, profile.BemolClientID)
+	s.CacheClientID(uid, profile.BemolClientID)
 	if profile.BemolClientID == "" {
-		return "", errNoClientLink
+		return "", ErrNoClientLink
 	}
 	return profile.BemolClientID, nil
 }
 
-func (srv *Server) cacheClientID(uid, clientID string) {
-	srv.clientIDMu.Lock()
-	if srv.clientIDCache == nil {
-		srv.clientIDCache = make(map[string]string)
+func (s *AccountStore) CacheClientID(uid, clientID string) {
+	s.clientIDMu.Lock()
+	if s.clientIDCache == nil {
+		s.clientIDCache = make(map[string]string)
 	}
-	srv.clientIDCache[uid] = clientID
-	srv.clientIDMu.Unlock()
+	s.clientIDCache[uid] = clientID
+	s.clientIDMu.Unlock()
 }

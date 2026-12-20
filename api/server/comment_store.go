@@ -12,6 +12,7 @@ import (
 	"google.golang.org/api/iterator"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"github.com/bemol/bmltok-api/internal/profile"
 )
 
 var (
@@ -35,18 +36,6 @@ func (srv *Server) commentStore() commentStore {
 		return srv.commentStoreOverride
 	}
 	return firestoreCommentStore{fb: srv.fb}
-}
-
-func authorDisplayLabel(email string) string {
-	e := strings.TrimSpace(email)
-	if e == "" {
-		return "Utilizador"
-	}
-	at := strings.Index(e, "@")
-	if at > 0 {
-		return e[:at]
-	}
-	return e
 }
 
 func commentVisibleStatus(status string) bool {
@@ -144,7 +133,7 @@ func (s firestoreCommentStore) createComment(ctx context.Context, uid, email, pr
 		ID:           id,
 		UID:          uid,
 		Email:        email,
-		DisplayLabel: authorDisplayLabel(email),
+		DisplayLabel: profile.AuthorDisplayLabel(email),
 		ProductID:    productID,
 		ParentID:     parentID,
 		Text:         text,

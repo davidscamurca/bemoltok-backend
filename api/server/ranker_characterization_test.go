@@ -135,7 +135,7 @@ func TestRecommendAndSimilarHTTPHandlers(t *testing.T) {
 	}
 
 	// 200 via token context + cached clientID
-	srv.clientIDCache["uid_linked"] = "C1"
+	srv.accounts.CacheClientID("uid_linked", "C1")
 	req = httptest.NewRequest(http.MethodGet, "/recommend?k=1", nil)
 	req = req.WithContext(auth.WithIdentity(req.Context(), "uid_linked", ""))
 	rec = httptest.NewRecorder()
@@ -145,7 +145,7 @@ func TestRecommendAndSimilarHTTPHandlers(t *testing.T) {
 	}
 
 	// 409 via token context + empty cached clientID (errNoClientLink offline)
-	srv.clientIDCache["uid_unlinked"] = ""
+	srv.accounts.CacheClientID("uid_unlinked", "")
 	req = httptest.NewRequest(http.MethodGet, "/recommend", nil)
 	req = req.WithContext(auth.WithIdentity(req.Context(), "uid_unlinked", ""))
 	rec = httptest.NewRecorder()

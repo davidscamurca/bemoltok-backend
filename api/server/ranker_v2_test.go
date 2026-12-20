@@ -13,6 +13,7 @@ import (
 	"github.com/bemol/bmltok-api/internal/auth"
 	"github.com/bemol/bmltok-api/internal/catalog"
 	"github.com/bemol/bmltok-api/internal/merchandising"
+	"github.com/bemol/bmltok-api/internal/profile"
 )
 
 func TestRecommendV2NumericalScenario(t *testing.T) {
@@ -41,25 +42,25 @@ func TestRecommendV2NumericalScenario(t *testing.T) {
 		Alpha: 0.7,
 	}
 
-	profiles := NewUserProfileStore(nil, 100)
+	profiles := profile.NewAffinityStore(nil, 100)
 	ctx := context.Background()
 	now := time.Now().UTC()
-	weights := DefaultEventWeights()
+	weights := profile.DefaultEventWeights()
 
 	// Joao liked an LG TV (similar to TVs), skipped a Sofa, and saw P_LG twice without clicking.
 	pTV := 2300.0
-	profiles.ApplyEvent(ctx, "uid_joao", EventInput{
+	profiles.ApplyEvent(ctx, "uid_joao", profile.InteractionSignal{
 		ProductID: "P_OTHER_TV", Category: "tv", Kind: "like", Value: 1.0,
 		At: now.Format(time.RFC3339), Name: "Smart TV 4K", Price: &pTV,
 	}, []float32{1, 0}, "Smart TV 4K", "", weights)
-	profiles.ApplyEvent(ctx, "uid_joao", EventInput{
+	profiles.ApplyEvent(ctx, "uid_joao", profile.InteractionSignal{
 		ProductID: "P_OTHER_SOFA", Category: "moveis", Kind: "skip", Value: 1.0,
 		At: now.Format(time.RFC3339), Name: "Sofa",
 	}, []float32{-1, 0}, "Sofa", "", weights)
-	profiles.ApplyEvent(ctx, "uid_joao", EventInput{
+	profiles.ApplyEvent(ctx, "uid_joao", profile.InteractionSignal{
 		ProductID: "P_LG", Category: "tv", Kind: "view", Value: 1.0, At: now.Format(time.RFC3339),
 	}, nil, "Smart TV LG 55 4K", "", weights)
-	profiles.ApplyEvent(ctx, "uid_joao", EventInput{
+	profiles.ApplyEvent(ctx, "uid_joao", profile.InteractionSignal{
 		ProductID: "P_LG", Category: "tv", Kind: "view", Value: 1.0, At: now.Format(time.RFC3339),
 	}, nil, "Smart TV LG 55 4K", "", weights)
 
@@ -118,19 +119,25 @@ func TestRecommendV2ColdStartAndOnboarding(t *testing.T) {
 
 	srv := &Server{
 		indexStore: catalog.NewIndexStore(idx),
-		profiles: NewUserProfileStore(nil, 100),
+		profiles: profile.NewAffinityStore(nil, 100),
 		merch:    merchandising.NewEngine(idx),
 	}
+	srv.accounts = profile.NewAccountStore(nil, nil)
+	srv.accounts.CacheClientID("uid_cold", "")
 
 	// 1. GET /onboarding/categories
 	req := httptest.NewRequest(http.MethodGet, "/onboarding/categories", nil)
 	rr := httptest.NewRecorder()
-	srv.handleOnboardingCategories(rr, req)
+	profile.NewHandler(srv.accountStore(), srv.profiles, srv.indexStore, srv.media, nil, "").HandleOnboardingCategories(rr, req)
 	if rr.Code != http.StatusOK {
 		t.Fatalf("expected 200 on /onboarding/categories, got %d", rr.Code)
 	}
 	var catResp struct {
-		Categories []onboardingCategoryItem `json:"categories"`
+		Categories []struct {
+			ID           string `json:"id"`
+			Label        string `json:"label"`
+			ProductCount int    `json:"product_count"`
+		} `json:"categories"`
 	}
 	if err := json.NewDecoder(rr.Body).Decode(&catResp); err != nil {
 		t.Fatalf("decode categories: %v", err)
@@ -140,11 +147,11 @@ func TestRecommendV2ColdStartAndOnboarding(t *testing.T) {
 	}
 
 	// 2. POST /me/interests with "audio"
-	body, _ := json.Marshal(setInterestsRequest{Categories: []string{"audio"}, Skipped: false})
+	body, _ := json.Marshal(map[string]interface{}{"categories": []string{"audio"}, "skipped": false})
 	req = httptest.NewRequest(http.MethodPost, "/me/interests", bytes.NewReader(body))
 	req = req.WithContext(auth.WithIdentity(req.Context(), "uid_new", ""))
 	rr = httptest.NewRecorder()
-	srv.handleSetInterests(rr, req)
+	profile.NewHandler(srv.accountStore(), srv.profiles, srv.indexStore, srv.media, nil, "").HandleSetInterests(rr, req)
 	if rr.Code != http.StatusOK {
 		t.Fatalf("expected 200 on /me/interests, got %d: %s", rr.Code, rr.Body.String())
 	}
@@ -169,11 +176,11 @@ func TestRecommendV2ColdStartAndOnboarding(t *testing.T) {
 	}
 
 	// 4. POST /me/interests skipped=true for another user
-	skipBody, _ := json.Marshal(setInterestsRequest{Skipped: true})
+	skipBody, _ := json.Marshal(map[string]interface{}{"skipped": true})
 	req = httptest.NewRequest(http.MethodPost, "/me/interests", bytes.NewReader(skipBody))
 	req = req.WithContext(auth.WithIdentity(req.Context(), "uid_skip", ""))
 	rr = httptest.NewRecorder()
-	srv.handleSetInterests(rr, req)
+	profile.NewHandler(srv.accountStore(), srv.profiles, srv.indexStore, srv.media, nil, "").HandleSetInterests(rr, req)
 	if rr.Code != http.StatusOK {
 		t.Fatalf("expected 200 on skipped /me/interests, got %d", rr.Code)
 	}
@@ -251,10 +258,12 @@ func TestHandleFeedV2MicroWindowAndExclude(t *testing.T) {
 
 	srv := &Server{
 		indexStore:   catalog.NewIndexStore(idx),
-		clientIDCache: map[string]string{"uid_cold": ""}, // no ID_CLIENTE
-		profiles:      NewUserProfileStore(nil, 100),
+		
+		profiles:      profile.NewAffinityStore(nil, 100),
 		merch:         merchandising.NewEngine(idx),
 	}
+	srv.accounts = profile.NewAccountStore(nil, nil)
+	srv.accounts.CacheClientID("uid_cold", "")
 
 	req := httptest.NewRequest(http.MethodGet, "/feed?version=2&limit=2&exclude=P1", nil)
 	req = req.WithContext(auth.WithIdentity(req.Context(), "uid_cold", ""))

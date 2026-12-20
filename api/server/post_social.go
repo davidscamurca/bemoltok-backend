@@ -14,6 +14,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/bemol/bmltok-api/internal/auth"
+	"github.com/bemol/bmltok-api/internal/profile"
 )
 
 const (
@@ -238,7 +239,7 @@ func (srv *Server) createPostComment(ctx context.Context, uid, email, postID, pa
 	id := uuid.NewString()
 	now := time.Now().UTC()
 	c := postCommentDoc{
-		ID: id, UID: uid, Email: email, DisplayLabel: authorDisplayLabel(email),
+		ID: id, UID: uid, Email: email, DisplayLabel: profile.AuthorDisplayLabel(email),
 		PostID: postID, ParentID: parentID, Text: text, CreatedAt: now,
 		LikeCount: 0, Status: commentStatusPublished,
 	}

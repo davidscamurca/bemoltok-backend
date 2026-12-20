@@ -1,4 +1,4 @@
-package main
+package profile
 
 import (
 	"context"
@@ -9,14 +9,14 @@ import (
 )
 
 func TestUserProfileApplyEventAndScoring(t *testing.T) {
-	store := NewUserProfileStore(nil, 100)
+	store := NewAffinityStore(nil, 100)
 	ctx := context.Background()
 	weights := DefaultEventWeights()
 	now := time.Now().UTC()
 
 	price := 2400.0
 	emb := []float32{0.6, 0.8}
-	store.ApplyEvent(ctx, "u1", EventInput{
+	store.ApplyEvent(ctx, "u1", InteractionSignal{
 		ProductID: "P1",
 		Category:  "tv",
 		Kind:      "like",
@@ -67,7 +67,7 @@ func TestUserProfileApplyEventAndScoring(t *testing.T) {
 	}
 
 	// Skip event: negative direction & consumed
-	store.ApplyEvent(ctx, "u1", EventInput{
+	store.ApplyEvent(ctx, "u1", InteractionSignal{
 		ProductID: "P2",
 		Category:  "moveis",
 		Kind:      "skip",
@@ -83,14 +83,14 @@ func TestUserProfileApplyEventAndScoring(t *testing.T) {
 	}
 
 	// View event: increments SeenCounts, NOT consumed
-	store.ApplyEvent(ctx, "u1", EventInput{
+	store.ApplyEvent(ctx, "u1", InteractionSignal{
 		ProductID: "P3",
 		Category:  "tv",
 		Kind:      "view",
 		Value:     1.0,
 		At:        now.Format(time.RFC3339),
 	}, nil, "TV LG", "LG", weights)
-	store.ApplyEvent(ctx, "u1", EventInput{
+	store.ApplyEvent(ctx, "u1", InteractionSignal{
 		ProductID: "P3",
 		Category:  "tv",
 		Kind:      "view",
@@ -107,13 +107,13 @@ func TestUserProfileApplyEventAndScoring(t *testing.T) {
 }
 
 func TestUserProfileRingBufferAndLRU(t *testing.T) {
-	store := NewUserProfileStore(nil, 2)
+	store := NewAffinityStore(nil, 2)
 	ctx := context.Background()
 	weights := DefaultEventWeights()
 
 	// Consumed ring buffer cap at 300
 	for i := 0; i < 320; i++ {
-		store.ApplyEvent(ctx, "u_ring", EventInput{
+		store.ApplyEvent(ctx, "u_ring", InteractionSignal{
 			ProductID: fmt.Sprintf("P_%d", i),
 			Category:  "cat",
 			Kind:      "like",
@@ -163,11 +163,11 @@ func TestEventWeightsV21Signals(t *testing.T) {
 		t.Fatalf("related_open weight: got %v want 0.8", got)
 	}
 
-	store := NewUserProfileStore(nil, 10)
+	store := NewAffinityStore(nil, 10)
 	ctx := context.Background()
 	emb := []float32{1, 0, 0, 0}
 	for _, kind := range []string{"scroll_back", "carousel_swipe", "search_intent", "related_open"} {
-		store.ApplyEvent(ctx, "u_v21", EventInput{
+		store.ApplyEvent(ctx, "u_v21", InteractionSignal{
 			ProductID: "SKU100",
 			Category:  "121",
 			Kind:      kind,

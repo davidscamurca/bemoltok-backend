@@ -12,6 +12,7 @@ import (
 	"google.golang.org/api/iterator"
 
 	"github.com/bemol/bmltok-api/internal/auth"
+	"github.com/bemol/bmltok-api/internal/profile"
 )
 
 // Social features: likes, bookmarks and comments persisted per user / product
@@ -176,7 +177,7 @@ func (srv *Server) handleMeBookmarks(w http.ResponseWriter, r *http.Request) {
 }
 
 func (srv *Server) listUserProductIDs(ctx context.Context, uid, sub string) ([]string, error) {
-	iter := srv.fb.Firestore.Collection(usersCollection).Doc(uid).Collection(sub).Documents(ctx)
+	iter := srv.fb.Firestore.Collection(profile.UsersCollection).Doc(uid).Collection(sub).Documents(ctx)
 	defer iter.Stop()
 	out := make([]string, 0)
 	for {
@@ -197,7 +198,7 @@ func (srv *Server) setUserProductFlag(ctx context.Context, uid, sub, productID s
 	if productID == "" {
 		return nil
 	}
-	ref := srv.fb.Firestore.Collection(usersCollection).Doc(uid).Collection(sub).Doc(productID)
+	ref := srv.fb.Firestore.Collection(profile.UsersCollection).Doc(uid).Collection(sub).Doc(productID)
 	if !on {
 		_, err := ref.Delete(ctx)
 		return err

@@ -17,6 +17,7 @@ import (
 	"github.com/bemol/bmltok-api/internal/besearch"
 	"github.com/bemol/bmltok-api/internal/catalog"
 	"github.com/bemol/bmltok-api/internal/merchandising"
+	"github.com/bemol/bmltok-api/internal/profile"
 )
 
 func writeFloat32Bin(t *testing.T, path string, vals []float32) {
@@ -93,11 +94,11 @@ func newDegradedContractServer(t *testing.T, authRequired bool) *Server {
 		indexStore:      catalog.NewIndexStore(idx),
 		artifactsDir:    dir,
 		productStats:    make(map[string]ProductStats),
-		clientIDCache:   make(map[string]string),
 		auth:            auth.NewService(nil, nil, nil, auth.Config{AuthRequired: authRequired, AdminToken: "test-admin-secret"}),
 		adminToken:      "test-admin-secret",
 		filterVtexStock: true,
-		profiles:        NewUserProfileStore(nil, defaultMaxCachedUsers),
+		accounts:        profile.NewAccountStore(nil, nil),
+		profiles:        profile.NewAffinityStore(nil, profile.DefaultMaxCachedUsers),
 		merch:           merchandising.NewEngine(idx),
 	}
 	srv.SetActiveRecommenderConfig(DefaultRecommenderConfig(idx.Alpha))
@@ -364,7 +365,7 @@ func TestRoutesContractDecodeJSONBodyAndHealthStatsAge(t *testing.T) {
 	req = httptest.NewRequest(http.MethodPost, "/me/avatar-upload-url", strings.NewReader(`{"content_type":"image/png"}`))
 	req = req.WithContext(auth.WithIdentity(req.Context(), "u1", ""))
 	rec = httptest.NewRecorder()
-	srv.handleAvatarUploadURL(rec, req)
+	profile.NewHandler(srv.accounts, srv.profiles, srv.indexStore, srv.media, nil, "").HandleAvatarUploadURL(rec, req)
 	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "media storage not configured") {
 		t.Fatalf("avatar-upload-url: got %d body=%s", rec.Code, rec.Body.String())
 	}

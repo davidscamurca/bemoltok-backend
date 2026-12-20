@@ -8,6 +8,7 @@ import (
 
 	"github.com/bemol/bmltok-api/internal/auth"
 	"github.com/bemol/bmltok-api/internal/catalog"
+	"github.com/bemol/bmltok-api/internal/profile"
 )
 
 func TestHandleFeedFiltersOutOfStockProducts(t *testing.T) {
@@ -62,10 +63,12 @@ func TestHandleFeedFiltersOutOfStockProducts(t *testing.T) {
 			Dims:  2,
 			Alpha: 0.7,
 		}),
-		clientIDCache: map[string]string{"uid_1": "cli_1"},
+		
 		vtex: catalog.NewVTEXClient(ts.URL, "k", "t", ts.Client()),
 		filterVtexStock: true,
 	}
+	srv.accounts = profile.NewAccountStore(nil, nil)
+	srv.accounts.CacheClientID("uid_1", "cli_1")
 
 	req := httptest.NewRequest(http.MethodGet, "/feed?cursor=0&limit=10", nil)
 	req = req.WithContext(auth.WithIdentity(req.Context(), "uid_1", ""))

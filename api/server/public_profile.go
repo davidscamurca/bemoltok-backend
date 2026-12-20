@@ -10,6 +10,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/bemol/bmltok-api/internal/auth"
+	"github.com/bemol/bmltok-api/internal/profile"
 )
 
 // PublicUserProfile is the public projection of a user's identity and activity
@@ -62,12 +63,12 @@ func (srv *Server) getPublicProfile(w http.ResponseWriter, r *http.Request, targ
 
 	// Try loading users/{targetUID} doc.
 	if srv.fb != nil && srv.fb.Firestore != nil {
-		userDoc, err := srv.fb.Firestore.Collection(usersCollection).Doc(targetUID).Get(ctx)
+		userDoc, err := srv.fb.Firestore.Collection(profile.UsersCollection).Doc(targetUID).Get(ctx)
 		if err == nil {
 			userFound = true
-			var u UserProfile
+			var u profile.UserProfile
 			if err := userDoc.DataTo(&u); err == nil && u.Email != "" {
-				displayLabel = authorDisplayLabel(u.Email)
+				displayLabel = profile.AuthorDisplayLabel(u.Email)
 			}
 		} else if status.Code(err) != codes.NotFound {
 			log.Printf("public_profile: load user %s failed: %v", targetUID, err)

@@ -14,6 +14,7 @@ import (
 
 	"github.com/bemol/bmltok-api/internal/auth"
 	"github.com/bemol/bmltok-api/internal/catalog"
+	"github.com/bemol/bmltok-api/internal/profile"
 )
 
 const (
@@ -94,9 +95,9 @@ func (srv *Server) handleFeed(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	clientID, err := srv.resolveClientID(r.Context(), uid)
+	clientID, err := srv.accountStore().ResolveClientID(r.Context(), uid)
 	if err != nil {
-		if err == errNoClientLink {
+		if err == profile.ErrNoClientLink {
 			writeJSON(w, 409, map[string]string{"error": "no ID_CLIENTE linked; call POST /me/client-id first"})
 			return
 		}
@@ -205,7 +206,7 @@ func (srv *Server) handleFeed(w http.ResponseWriter, r *http.Request) {
 }
 
 func (srv *Server) handleFeedV2(w http.ResponseWriter, r *http.Request, uid string) {
-	clientID, err := srv.resolveClientID(r.Context(), uid)
+	clientID, err := srv.accountStore().ResolveClientID(r.Context(), uid)
 	if err != nil {
 		// In v2, missing ID_CLIENTE is gracefully handled via cold-start profile.
 		clientID = ""
@@ -516,15 +517,15 @@ func (srv *Server) loadAuthorLabels(ctx context.Context, docs []*firestore.Docum
 		seen[p.UID] = struct{}{}
 	}
 	for uid := range seen {
-		snap, err := srv.fb.Firestore.Collection(usersCollection).Doc(uid).Get(ctx)
+		snap, err := srv.fb.Firestore.Collection(profile.UsersCollection).Doc(uid).Get(ctx)
 		if err != nil {
 			continue
 		}
-		var u UserProfile
+		var u profile.UserProfile
 		if err := snap.DataTo(&u); err != nil {
 			continue
 		}
-		out[uid] = authorDisplayLabel(u.Email)
+		out[uid] = profile.AuthorDisplayLabel(u.Email)
 	}
 	return out
 }

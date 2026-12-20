@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/bemol/bmltok-api/internal/auth"
+	"github.com/bemol/bmltok-api/internal/profile"
 )
 
 type memCommentStore struct {
@@ -77,7 +78,7 @@ func (m *memCommentStore) createComment(_ context.Context, uid, email, productID
 		ID:           id,
 		UID:          uid,
 		Email:        email,
-		DisplayLabel: authorDisplayLabel(email),
+		DisplayLabel: profile.AuthorDisplayLabel(email),
 		ProductID:    productID,
 		ParentID:     parentID,
 		Text:         text,
@@ -328,10 +329,10 @@ func TestCreateCommentRejectsModerationFields(t *testing.T) {
 }
 
 func TestAuthorDisplayLabel(t *testing.T) {
-	if got := authorDisplayLabel("joao@bemol.com.br"); got != "joao" {
+	if got := profile.AuthorDisplayLabel("joao@bemol.com.br"); got != "joao" {
 		t.Fatalf("got %q", got)
 	}
-	if got := authorDisplayLabel(""); got != "Utilizador" {
+	if got := profile.AuthorDisplayLabel(""); got != "Utilizador" {
 		t.Fatalf("got %q", got)
 	}
 }

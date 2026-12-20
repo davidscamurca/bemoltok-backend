@@ -16,6 +16,7 @@ import (
 
 	"github.com/bemol/bmltok-api/internal/auth"
 	"github.com/bemol/bmltok-api/internal/media"
+	"github.com/bemol/bmltok-api/internal/profile"
 )
 
 // ── UGC (user-generated posts) ────────────────────────────────────────────────
@@ -395,7 +396,7 @@ func (srv *Server) completePost(w http.ResponseWriter, r *http.Request, uid, pos
 	doc.Status = postStatusPublished
 	doc.PublishedAt = &now
 	if doc.AuthorLabel == "" {
-		doc.AuthorLabel = authorDisplayLabel(auth.EmailFromContext(ctx))
+		doc.AuthorLabel = profile.AuthorDisplayLabel(auth.EmailFromContext(ctx))
 	}
 	if _, err := ref.Set(ctx, doc); err != nil {
 		log.Printf("posts: publish failed: %v", err)

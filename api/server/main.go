@@ -26,6 +26,8 @@ import (
 	"github.com/bemol/bmltok-api/internal/httpx"
 	"github.com/bemol/bmltok-api/internal/media"
 	"github.com/bemol/bmltok-api/internal/merchandising"
+	"github.com/bemol/bmltok-api/internal/profile"
+	"cloud.google.com/go/firestore"
 )
 
 // ── Constants ─────────────────────────────────────────────────────────────────
@@ -144,11 +146,10 @@ type Server struct {
 	// (returns 503) so it is never publicly callable by accident.
 	adminToken string
 
-	// directory maps HMAC-SHA256(secret, email) → bemolClientId, loaded from a
-	// hashed artifact. Enables automatic ID_CLIENTE linking at login. Empty when
-	// the artifact is absent (users fall back to manual entry).
-	directory           map[string]string
-	directoryHMACSecret string
+	// accounts encapsulates users/{uid}, avatar URL hydration and clientID cache.
+	accounts *profile.AccountStore
+	// profileHandler serves /me*, /onboarding/categories.
+	profileHandler *profile.Handler
 
 	// media signs GCS V4 URLs for both avatars and UGC posts.
 	media *media.Store
@@ -170,15 +171,11 @@ type Server struct {
 	// nil means use Firestore via srv.fb.
 	commentStoreOverride commentStore
 
-	// uid → bemolClientId cache to avoid a Firestore read per /recommend.
-	clientIDMu    sync.RWMutex
-	clientIDCache map[string]string
-
 	// Remote recommender configuration runtime and cache
 	recRuntime recommenderRuntime
 
 	// v2 real-time user affinity profiles (RAM LRU + Firestore write-behind)
-	profiles *UserProfileStore
+	profiles *profile.AffinityStore
 
 	// v2 merchandising rules engine (inverted index + pre-compiled vectors)
 	merch *merchandising.Engine
@@ -238,6 +235,13 @@ func (t *topK) sorted() []scored {
 	copy(res, t.items)
 	sort.Slice(res, func(a, b int) bool { return res[a].score > res[b].score })
 	return res
+}
+
+func (srv *Server) accountStore() *profile.AccountStore {
+	if srv.accounts != nil {
+		return srv.accounts
+	}
+	return profile.NewAccountStore(nil, srv.media)
 }
 
 func (srv *Server) getIndex() *catalog.Index {
@@ -625,9 +629,9 @@ func (srv *Server) handleRecommend(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, 401, map[string]string{"error": "missing client_id or auth token"})
 			return
 		}
-		cid, err := srv.resolveClientID(r.Context(), uid)
+		cid, err := srv.accountStore().ResolveClientID(r.Context(), uid)
 		if err != nil {
-			if err == errNoClientLink {
+			if err == profile.ErrNoClientLink {
 				writeJSON(w, 409, map[string]string{"error": "no ID_CLIENTE linked; call POST /me/client-id first"})
 				return
 			}
@@ -907,223 +911,6 @@ func userBucket(userID, experimentID string) float64 {
 	return float64(n) / float64(0xFFFFFFFF)
 }
 
-// ── Identity (Phase 2) ────────────────────────────────────────────────────────
-
-// handleMe returns (creating on first call) the authenticated user's profile.
-// Requires a valid Firebase ID token — there is no legacy fallback here.
-func (srv *Server) handleMe(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		writeJSON(w, 405, map[string]string{"error": "method not allowed"})
-		return
-	}
-	if srv.fb == nil {
-		writeJSON(w, 503, map[string]string{"error": "auth not configured"})
-		return
-	}
-	uid, ok := auth.UIDFromContext(r.Context())
-	if !ok {
-		writeJSON(w, 401, map[string]string{"error": "authentication required"})
-		return
-	}
-	profile, err := srv.getOrCreateUser(r.Context(), uid, auth.EmailFromContext(r.Context()))
-	if err != nil {
-		writeJSON(w, 500, map[string]string{"error": "profile error: " + err.Error()})
-		return
-	}
-	// Automatic ID_CLIENTE linking from the email directory. Only fires when the
-	// user has no link yet; on a miss the app keeps the manual-entry flow.
-	if profile.BemolClientID == "" {
-		if linked, ok := srv.tryAutoLink(r.Context(), uid, profile.Email); ok {
-			profile = linked
-		}
-	}
-
-	var hasHistory bool
-	if idx := srv.getIndex(); idx != nil && profile.BemolClientID != "" {
-		_, hasHistory = idx.ClientMap[profile.BemolClientID]
-	}
-	profile.HasPurchaseHistory = hasHistory
-
-	srv.hydrateAvatarURL(profile)
-
-	if srv.profiles != nil {
-		up := srv.profiles.GetOrLoad(r.Context(), uid)
-		profile.NeedsOnboarding = !up.OnboardingCompleted
-	} else {
-		profile.NeedsOnboarding = true
-	}
-
-	writeJSON(w, 200, profile)
-}
-
-type onboardingCategoryItem struct {
-	ID           string `json:"id"`
-	Label        string `json:"label"`
-	ProductCount int    `json:"product_count"`
-}
-
-func (srv *Server) handleOnboardingCategories(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		writeJSON(w, 405, map[string]string{"error": "method not allowed"})
-		return
-	}
-	idx := srv.getIndex()
-	if idx == nil {
-		writeJSON(w, 200, map[string]interface{}{"categories": []onboardingCategoryItem{}})
-		return
-	}
-
-	type catAgg struct {
-		label string
-		count int
-		pop   float64
-	}
-	agg := make(map[string]*catAgg)
-	for i, pid := range idx.ProductIDs {
-		pm := idx.Meta[pid]
-		raw := strings.TrimSpace(pm.Category)
-		if raw == "" {
-			continue
-		}
-		key := strings.ToLower(raw)
-		entry, ok := agg[key]
-		if !ok {
-			entry = &catAgg{label: catalog.CategoryDisplayName(raw)}
-			agg[key] = entry
-		}
-		entry.count++
-		if i < len(idx.ProductPop) {
-			entry.pop += float64(idx.ProductPop[i])
-		}
-	}
-
-	// Curated Bemol retail categories first (using human-readable names),
-	// falling back to any non-numeric categories present in custom/test catalogs.
-	seen := make(map[string]struct{})
-	list := make([]onboardingCategoryItem, 0, 20)
-	for _, code := range catalog.OnboardingCategoryOrder() {
-		if a, ok := agg[code]; ok && a.count > 0 {
-			seen[code] = struct{}{}
-			list = append(list, onboardingCategoryItem{
-				ID:           code,
-				Label:        a.label,
-				ProductCount: a.count,
-			})
-		}
-	}
-	if len(list) == 0 {
-		for id, a := range agg {
-			if _, ok := seen[id]; ok {
-				continue
-			}
-			list = append(list, onboardingCategoryItem{
-				ID:           id,
-				Label:        a.label,
-				ProductCount: a.count,
-			})
-		}
-		sort.Slice(list, func(i, j int) bool {
-			if list[i].ProductCount != list[j].ProductCount {
-				return list[i].ProductCount > list[j].ProductCount
-			}
-			return list[i].Label < list[j].Label
-		})
-	}
-	if len(list) > 20 {
-		list = list[:20]
-	}
-	writeJSON(w, 200, map[string]interface{}{"categories": list})
-}
-
-type setInterestsRequest struct {
-	Categories []string `json:"categories"`
-	Skipped    bool     `json:"skipped"`
-}
-
-func (srv *Server) handleSetInterests(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeJSON(w, 405, map[string]string{"error": "method not allowed"})
-		return
-	}
-	uid, ok := auth.UIDFromContext(r.Context())
-	if !ok {
-		writeJSON(w, 401, map[string]string{"error": "authentication required"})
-		return
-	}
-	var req setInterestsRequest
-	if !decodeJSONBody(w, r, &req) {
-		return
-	}
-	if srv.profiles == nil {
-		srv.profiles = NewUserProfileStore(nil, defaultMaxCachedUsers)
-	}
-
-	var centroid []float32
-	if !req.Skipped && len(req.Categories) > 0 {
-		centroid = srv.computeCategoryCentroid(req.Categories)
-	}
-	updated := srv.profiles.SetInterests(r.Context(), uid, req.Categories, req.Skipped, centroid, 6.0)
-	_ = srv.profiles.FlushDirty(r.Context())
-
-	var prefs []string
-	if updated != nil {
-		prefs = updated.PreferredCategories
-	}
-	writeJSON(w, 200, map[string]interface{}{
-		"status":               "ok",
-		"onboarding_completed": true,
-		"preferred_categories": prefs,
-	})
-}
-
-type clientIDRequest struct {
-	BemolClientID string `json:"bemol_client_id"`
-}
-
-// handleSetClientID links a Bemol ID_CLIENTE to the authenticated user.
-// The id is validated against the embedding index: an id without an embedding
-// would yield no recommendations, so it is rejected with a helpful error.
-// Self-declared links are stored with clientIdVerified=false; the future
-// ID_CLIENTE:EMAIL directory will set it to true automatically.
-func (srv *Server) handleSetClientID(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeJSON(w, 405, map[string]string{"error": "method not allowed"})
-		return
-	}
-	if srv.fb == nil {
-		writeJSON(w, 503, map[string]string{"error": "auth not configured"})
-		return
-	}
-	uid, ok := auth.UIDFromContext(r.Context())
-	if !ok {
-		writeJSON(w, 401, map[string]string{"error": "authentication required"})
-		return
-	}
-
-	var req clientIDRequest
-	if !decodeJSONBody(w, r, &req) {
-		return
-	}
-	clientID := strings.TrimSpace(req.BemolClientID)
-	if clientID == "" {
-		writeJSON(w, 400, map[string]string{"error": "missing bemol_client_id"})
-		return
-	}
-
-	exists := srv.indexStore.HasClient(clientID)
-	if !exists {
-		writeJSON(w, 422, map[string]string{"error": "ID_CLIENTE not found in recommendation index"})
-		return
-	}
-
-	profile, err := srv.setClientID(r.Context(), uid, clientID, false)
-	if err != nil {
-		writeJSON(w, 500, map[string]string{"error": "link error: " + err.Error()})
-		return
-	}
-	writeJSON(w, 200, profile)
-}
-
 // handleAdminReload hot-swaps the embedding index without restarting the server.
 // After loading, UCB scores are recomputed against the new product list using
 // the current in-memory stats.
@@ -1212,12 +999,9 @@ func main() {
 		indexStore:          catalog.NewIndexStore(idx),
 		artifactsDir:        artifactsDir,
 		productStats:        make(map[string]ProductStats),
-		clientIDCache:       make(map[string]string),
-		adminToken:          adminToken,
-		directoryHMACSecret: dirHMACSecret,
-		filterVtexStock:     os.Getenv("FILTER_VTEX_STOCK") != "false",
+		adminToken:      adminToken,
+		filterVtexStock: os.Getenv("FILTER_VTEX_STOCK") != "false",
 	}
-	srv.profiles = NewUserProfileStore(nil, defaultMaxCachedUsers)
 	srv.merch = merchandising.NewEngine(idx)
 
 	// Email→ID_CLIENTE directory (hashed artifact). Optional: absence just
@@ -1226,10 +1010,11 @@ func main() {
 	if dirPath == "" {
 		dirPath = artifactsDir + "/email_cli.hashed.csv"
 	}
-	if dir, err := loadDirectory(dirPath); err != nil {
+	var directory map[string]string
+	if dir, err := profile.LoadDirectory(dirPath); err != nil {
 		log.Printf("WARNING: email directory not loaded (%v) — auto-link disabled", err)
 	} else {
-		srv.directory = dir
+		directory = dir
 		log.Printf("Email directory loaded: %d entries from %s", len(dir), dirPath)
 	}
 
@@ -1307,8 +1092,14 @@ func main() {
 
 	bgCtx, bgCancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer bgCancel()
+	var fsClient *firestore.Client
 	if srv.fb != nil {
-		srv.profiles = NewUserProfileStore(srv.fb.Firestore, defaultMaxCachedUsers)
+		fsClient = srv.fb.Firestore
+	}
+	srv.accounts = profile.NewAccountStore(fsClient, srv.media)
+	srv.profiles = profile.NewAffinityStore(fsClient, profile.DefaultMaxCachedUsers)
+	srv.profileHandler = profile.NewHandler(srv.accounts, srv.profiles, srv.indexStore, srv.media, directory, dirHMACSecret)
+	if srv.fb != nil {
 		srv.profiles.StartDirtyFlushWorker(bgCtx, 10*time.Second)
 		if srv.merch != nil {
 			srv.merch.StartSync(bgCtx, srv.fb.Firestore)
@@ -1383,12 +1174,16 @@ func (srv *Server) routes() *http.ServeMux {
 	mux.HandleFunc("/experiments", authSvc.Middleware(srv.handleExperiments))
 
 	// Auth-only.
-	mux.HandleFunc("/me", authSvc.Middleware(srv.handleMe))
-	mux.HandleFunc("/me/profile", authSvc.Middleware(srv.handleUpdateProfile))
-	mux.HandleFunc("/me/avatar-upload-url", authSvc.Middleware(srv.handleAvatarUploadURL))
-	mux.HandleFunc("/me/client-id", authSvc.Middleware(srv.handleSetClientID))
-	mux.HandleFunc("/me/interests", authSvc.Middleware(srv.handleSetInterests))
-	mux.HandleFunc("/onboarding/categories", authSvc.Middleware(srv.handleOnboardingCategories))
+	profHandler := srv.profileHandler
+	if profHandler == nil {
+		profHandler = profile.NewHandler(srv.accountStore(), srv.profiles, srv.indexStore, srv.media, nil, "")
+	}
+	mux.HandleFunc("/me", authSvc.Middleware(profHandler.HandleMe))
+	mux.HandleFunc("/me/profile", authSvc.Middleware(profHandler.HandleUpdateProfile))
+	mux.HandleFunc("/me/avatar-upload-url", authSvc.Middleware(profHandler.HandleAvatarUploadURL))
+	mux.HandleFunc("/me/client-id", authSvc.Middleware(profHandler.HandleSetClientID))
+	mux.HandleFunc("/me/interests", authSvc.Middleware(profHandler.HandleSetInterests))
+	mux.HandleFunc("/onboarding/categories", authSvc.Middleware(profHandler.HandleOnboardingCategories))
 	mux.HandleFunc("/me/likes", authSvc.Middleware(srv.handleMeLikes))
 	mux.HandleFunc("/me/likes/", authSvc.Middleware(srv.handleMeLikes))
 	mux.HandleFunc("/me/bookmarks", authSvc.Middleware(srv.handleMeBookmarks))
@@ -1440,5 +1235,13 @@ func (srv *Server) applyEventToUserProfile(ctx context.Context, uid string, ev E
 		}
 	}
 
-	srv.profiles.ApplyEvent(ctx, uid, ev, prodEmb, prodName, prodBrand, DefaultEventWeights())
+	srv.profiles.ApplyEvent(ctx, uid, profile.InteractionSignal{
+		ProductID: ev.ProductID,
+		Category:  ev.Category,
+		Kind:      ev.Kind,
+		Value:     ev.Value,
+		At:        ev.At,
+		Name:      ev.Name,
+		Price:     ev.Price,
+	}, prodEmb, prodName, prodBrand, profile.DefaultEventWeights())
 }
