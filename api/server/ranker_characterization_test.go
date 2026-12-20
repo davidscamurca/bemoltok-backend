@@ -9,6 +9,7 @@ import (
 
 	"github.com/bemol/bmltok-api/internal/auth"
 	"github.com/bemol/bmltok-api/internal/catalog"
+	"github.com/bemol/bmltok-api/internal/events"
 )
 
 func almostEqual(a, b, tol float64) bool {
@@ -17,7 +18,7 @@ func almostEqual(a, b, tol float64) bool {
 
 func TestBuildUCBScoresCharacterization(t *testing.T) {
 	productIDs := []string{"UNSEEN", "ZERO_IMP", "PARTIAL", "WARM"}
-	stats := map[string]ProductStats{
+	stats := map[string]events.ProductStats{
 		"ZERO_IMP": {Impressions: 0, PositiveSignals: 0},
 		"PARTIAL":  {Impressions: 10, PositiveSignals: 3},
 		"WARM":     {Impressions: 50, PositiveSignals: 25},
@@ -76,7 +77,7 @@ func TestRecommendAndSimilarGoldenOutputs(t *testing.T) {
 	}
 
 	// With UCB boost: P3 gets unseen boost 1.0 (+gamma*1.0 = +0.20 => 0.61), moving ahead of warm P2 (0.57).
-	srv.productStats = map[string]ProductStats{
+	srv.productStats = map[string]events.ProductStats{
 		"P1": {Impressions: 60, PositiveSignals: 20},
 		"P2": {Impressions: 50, PositiveSignals: 10},
 	}
@@ -212,33 +213,3 @@ func TestRecommendAndSimilarHTTPHandlers(t *testing.T) {
 	}
 }
 
-func TestUserBucketAndEventIDCharacterization(t *testing.T) {
-	b1 := userBucket("user-1", "exp-a")
-	b2 := userBucket("user-1", "exp-a")
-	if b1 != b2 {
-		t.Fatalf("userBucket not deterministic: %v vs %v", b1, b2)
-	}
-	if b1 < 0 || b1 >= 1 {
-		t.Fatalf("userBucket out of [0,1): %v", b1)
-	}
-	if userBucket("user-1", "exp-a") == userBucket("user-2", "exp-a") {
-		t.Fatal("expected distinct buckets for distinct users")
-	}
-
-	// Explicit EventID returned verbatim.
-	explicit := eventID("u1", EventInput{EventID: "uuid-123", ProductID: "P1", Kind: "view", At: "2026-01-01T00:00:00Z"})
-	if explicit != "uuid-123" {
-		t.Fatalf("got %q, want uuid-123", explicit)
-	}
-
-	// Empty EventID produces deterministic 32-char lowercase hex hash.
-	ev := EventInput{ProductID: "P1", Kind: "like", At: "2026-01-01T00:00:00Z"}
-	h1 := eventID("u1", ev)
-	h2 := eventID("u1", ev)
-	if h1 != h2 || len(h1) != 32 {
-		t.Fatalf("unexpected deterministic eventID: %q vs %q (len=%d)", h1, h2, len(h1))
-	}
-	if h1 == eventID("u2", ev) {
-		t.Fatal("expected distinct eventID for different uid")
-	}
-}

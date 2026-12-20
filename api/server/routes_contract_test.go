@@ -18,6 +18,7 @@ import (
 	"github.com/bemol/bmltok-api/internal/catalog"
 	"github.com/bemol/bmltok-api/internal/merchandising"
 	"github.com/bemol/bmltok-api/internal/profile"
+	"github.com/bemol/bmltok-api/internal/events"
 )
 
 func writeFloat32Bin(t *testing.T, path string, vals []float32) {
@@ -93,7 +94,7 @@ func newDegradedContractServer(t *testing.T, authRequired bool) *Server {
 	srv := &Server{
 		indexStore:      catalog.NewIndexStore(idx),
 		artifactsDir:    dir,
-		productStats:    make(map[string]ProductStats),
+		productStats:    make(map[string]events.ProductStats),
 		auth:            auth.NewService(nil, nil, nil, auth.Config{AuthRequired: authRequired, AdminToken: "test-admin-secret"}),
 		adminToken:      "test-admin-secret",
 		filterVtexStock: true,
@@ -370,8 +371,7 @@ func TestRoutesContractDecodeJSONBodyAndHealthStatsAge(t *testing.T) {
 		t.Fatalf("avatar-upload-url: got %d body=%s", rec.Code, rec.Body.String())
 	}
 
-	// Ensure float32 math helper unused warnings are avoided.
-	if math.IsNaN(userBucket("u1", "exp1")) {
-		t.Fatal("userBucket returned NaN")
+	if math.IsNaN(events.UserBucket("u1", "exp1")) {
+		t.Fatal("UserBucket returned NaN")
 	}
 }

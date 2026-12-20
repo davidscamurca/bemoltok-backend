@@ -10,6 +10,7 @@ import (
 	"google.golang.org/api/iterator"
 
 	"github.com/bemol/bmltok-api/internal/catalog"
+	"github.com/bemol/bmltok-api/internal/events"
 )
 
 // ── Admin Pilot Quantitative Metrics ──────────────────────────────────────────
@@ -59,7 +60,7 @@ func (srv *Server) handleAdminPilotMetrics(w http.ResponseWriter, r *http.Reques
 	}
 
 	const maxScan = 2000
-	iter := srv.fb.Firestore.Collection(eventsCollection).
+	iter := srv.fb.Firestore.Collection(events.EventsCollection).
 		OrderBy("received_at", firestore.Desc).
 		Limit(maxScan).
 		Documents(r.Context())

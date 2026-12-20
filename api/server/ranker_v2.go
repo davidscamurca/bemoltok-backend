@@ -10,6 +10,7 @@ import (
 	"github.com/bemol/bmltok-api/internal/catalog"
 	"github.com/bemol/bmltok-api/internal/merchandising"
 	"github.com/bemol/bmltok-api/internal/profile"
+	"github.com/bemol/bmltok-api/internal/events"
 )
 
 type RankOptions struct {
@@ -339,7 +340,7 @@ func (srv *Server) recommendV2Internal(
 
 func assembleWindowV2(
 	idx *catalog.Index,
-	statsSnap map[string]ProductStats,
+	statsSnap map[string]events.ProductStats,
 	candidates []candScoredV2,
 	quotaRules []merchandising.QuotaRule,
 	limit int,

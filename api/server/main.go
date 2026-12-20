@@ -2,9 +2,7 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"log"
@@ -29,6 +27,7 @@ import (
 	"github.com/bemol/bmltok-api/internal/profile"
 	"cloud.google.com/go/firestore"
 	"github.com/bemol/bmltok-api/internal/social"
+	"github.com/bemol/bmltok-api/internal/events"
 )
 
 // ── Constants ─────────────────────────────────────────────────────────────────
@@ -42,17 +41,9 @@ const (
 	maxK             = 200
 
 	maxRequestBody    = httpx.MaxRequestBody // 1 MiB cap on any request body
-	maxEventsPerBatch = 500     // max events accepted in a single POST /events
 )
 
 // ── Types ─────────────────────────────────────────────────────────────────────
-
-// ProductStats holds UCB1 accumulators for one product, sourced from the
-// product_stats Firestore collection and refreshed every statsRefreshRate.
-type ProductStats struct {
-	Impressions     int64
-	PositiveSignals float64
-}
 
 // Recommendation is one item in the ranked feed returned to the Flutter app.
 type Recommendation struct {
@@ -88,41 +79,6 @@ type HealthResponse struct {
 
 // ── Event ingestion types ─────────────────────────────────────────────────────
 
-type EventInput struct {
-	EventID         string   `json:"event_id,omitempty"` // UUID from app; used for idempotency
-	ProductID       string   `json:"product_id"`
-	Category        string   `json:"category"`
-	Kind            string   `json:"kind"`
-	Value           float64  `json:"value"`
-	At              string   `json:"at"`
-	Name            string   `json:"name,omitempty"`
-	Price           *float64 `json:"price,omitempty"`
-	Rank            *int     `json:"rank,omitempty"`
-	Propensity      *float64 `json:"propensity,omitempty"`
-	InjectionSource string   `json:"injection_source,omitempty"`
-	ExperimentID    string   `json:"experiment_id,omitempty"`
-	Variant         string   `json:"variant,omitempty"`
-	SessionID       string   `json:"session_id,omitempty"`
-	ImpressionID    string   `json:"impression_id,omitempty"`
-	WeightsVersion  string   `json:"weights_version,omitempty"`
-}
-
-type EventsBatch struct {
-	Events []EventInput `json:"events"`
-}
-
-// ── Experiment types ──────────────────────────────────────────────────────────
-
-type ExperimentResult struct {
-	ExperimentID string                 `json:"experiment_id"`
-	Variant      string                 `json:"variant"`
-	Params       map[string]interface{} `json:"params"`
-}
-
-type ExperimentsResponse struct {
-	Experiments []ExperimentResult `json:"experiments"`
-}
-
 // ── Server ────────────────────────────────────────────────────────────────────
 
 type Server struct {
@@ -132,7 +88,7 @@ type Server struct {
 	// UCB stats refreshed from Firestore every statsRefreshRate.
 	// ucbScores is aligned 1:1 with idx.ProductIDs at the time of the last refresh.
 	statsMu          sync.RWMutex
-	productStats     map[string]ProductStats
+	productStats     map[string]events.ProductStats
 	ucbScores        []float32
 	totalImpressions int64
 	statsUpdatedAt   time.Time
@@ -157,6 +113,8 @@ type Server struct {
 
 	// social powers likes, bookmarks, comments, UGC posts and public profiles.
 	social *social.Service
+	// events powers /events, /clickout, /trends, /experiments and product_stats loading.
+	events *events.Service
 
 	// vtex proxies catalog SKU/search so AppKey/AppToken stay server-side.
 	// nil when VTEX_APP_KEY / VTEX_APP_TOKEN are unset (catalog routes → 503).
@@ -233,6 +191,17 @@ func (t *topK) sorted() []scored {
 	return res
 }
 
+func (srv *Server) eventsService() *events.Service {
+	if srv.events != nil {
+		return srv.events
+	}
+	var fsClient *firestore.Client
+	if srv.fb != nil {
+		fsClient = srv.fb.Firestore
+	}
+	return events.NewService(fsClient, srv.indexStore, srv.profiles, srv.authService())
+}
+
 func (srv *Server) socialService() *social.Service {
 	if srv.social != nil {
 		return srv.social
@@ -262,7 +231,7 @@ func (srv *Server) getIndex() *catalog.Index {
 // buildUCBScores computes a UCB1 exploration bonus for every product, aligned
 // with the productIDs slice. Products with >= warmThreshold impressions get
 // 0 (warm); unseen products get 1 (maximum exploration).
-func buildUCBScores(productIDs []string, stats map[string]ProductStats, total int64, c float32, warmThreshold int64) []float32 {
+func buildUCBScores(productIDs []string, stats map[string]events.ProductStats, total int64, c float32, warmThreshold int64) []float32 {
 	if c < 0 {
 		c = ucbC
 	}
@@ -298,7 +267,7 @@ func (srv *Server) refreshStats() error {
 		return nil
 	}
 
-	stats, totalImpressions, err := srv.loadProductStats(context.Background())
+	stats, totalImpressions, err := srv.eventsService().LoadProductStats(context.Background())
 	if err != nil {
 		return fmt.Errorf("loading product_stats: %w", err)
 	}
@@ -729,191 +698,6 @@ func (srv *Server) handleSimilar(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// handleEvents receives a batch of interaction events from the Flutter app and
-// persists them to Firestore (events/{eventId}). The identity (uid) comes from
-// the verified Firebase token, or the legacy X-User-Id header while
-// AUTH_REQUIRED=false — never from the body.
-//
-// Writes are idempotent (doc id = app eventId or hash of uid+product+kind+at):
-// duplicates are skipped and do not double-count the UCB1 counters.
-func (srv *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeJSON(w, 405, map[string]string{"error": "method not allowed"})
-		return
-	}
-	userID, ok := srv.authService().Identify(r)
-	if !ok {
-		writeJSON(w, 401, map[string]string{"error": "missing identity (Bearer token or X-User-Id)"})
-		return
-	}
-	if srv.fb == nil {
-		writeJSON(w, 503, map[string]string{"error": "event store not available"})
-		return
-	}
-
-	var batch EventsBatch
-	if !decodeJSONBody(w, r, &batch) {
-		return
-	}
-	if len(batch.Events) > maxEventsPerBatch {
-		writeJSON(w, 400, map[string]string{"error": "too many events in batch"})
-		return
-	}
-	if len(batch.Events) == 0 {
-		writeJSON(w, 200, map[string]int{"inserted": 0})
-		return
-	}
-
-	clientVersion := r.Header.Get("X-Client-Version")
-	ctx := r.Context()
-
-	inserted := 0
-	for _, ev := range batch.Events {
-		if ev.ProductID == "" || ev.Kind == "" {
-			continue
-		}
-		created, err := srv.writeEvent(ctx, userID, ev, clientVersion)
-		if err != nil {
-			log.Printf("event write error: %v", err)
-			continue
-		}
-		if !created {
-			continue // duplicate; already counted
-		}
-		inserted++
-		if err := srv.incrementProductStats(ctx, ev.ProductID, ev.Kind, ev.Value); err != nil {
-			log.Printf("product_stats increment error (product=%s): %v", ev.ProductID, err)
-		}
-		srv.applyEventToUserProfile(ctx, userID, ev)
-	}
-
-	writeJSON(w, 200, map[string]int{"inserted": inserted})
-}
-
-// handleClickout records a click-out — the strongest conversion signal (user
-// tapped to buy / open the product). It is sugar over a single click_out event.
-func (srv *Server) handleClickout(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeJSON(w, 405, map[string]string{"error": "method not allowed"})
-		return
-	}
-	userID, ok := srv.authService().Identify(r)
-	if !ok {
-		writeJSON(w, 401, map[string]string{"error": "missing identity (Bearer token or X-User-Id)"})
-		return
-	}
-	if srv.fb == nil {
-		writeJSON(w, 503, map[string]string{"error": "event store not available"})
-		return
-	}
-
-	var ev EventInput
-	if !decodeJSONBody(w, r, &ev) {
-		return
-	}
-	if ev.ProductID == "" {
-		writeJSON(w, 400, map[string]string{"error": "missing product_id"})
-		return
-	}
-	ev.Kind = "click_out"
-	if ev.Value == 0 {
-		ev.Value = 1.0
-	}
-	if ev.At == "" {
-		ev.At = time.Now().UTC().Format(time.RFC3339)
-	}
-
-	ctx := r.Context()
-	created, err := srv.writeEvent(ctx, userID, ev, r.Header.Get("X-Client-Version"))
-	if err != nil {
-		writeJSON(w, 500, map[string]string{"error": "clickout write: " + err.Error()})
-		return
-	}
-	if created {
-		if err := srv.incrementProductStats(ctx, ev.ProductID, ev.Kind, ev.Value); err != nil {
-			log.Printf("clickout stats increment error: %v", err)
-		}
-		srv.applyEventToUserProfile(ctx, userID, ev)
-	}
-	writeJSON(w, 200, map[string]interface{}{"status": "ok", "recorded": created})
-}
-
-// handleTrends returns the top-k trending products (highest positive signals).
-func (srv *Server) handleTrends(w http.ResponseWriter, r *http.Request) {
-	if srv.fb == nil {
-		writeJSON(w, 200, map[string]interface{}{"trends": []TrendItem{}})
-		return
-	}
-	k := defaultK
-	if qs := r.URL.Query().Get("k"); qs != "" {
-		if v, err := strconv.Atoi(qs); err == nil && v > 0 && v <= maxK {
-			k = v
-		}
-	}
-	items, err := srv.topTrends(r.Context(), k)
-	if err != nil {
-		writeJSON(w, 500, map[string]string{"error": "trends query: " + err.Error()})
-		return
-	}
-	writeJSON(w, 200, map[string]interface{}{"trends": items})
-}
-
-// handleExperiments returns the A/B test variant and params for each active
-// experiment the given user belongs to. Variant assignment is deterministic:
-//
-//	bucket = SHA-256(user_id + ":" + experiment_id)[0:4] / 0xFFFFFFFF
-//
-// If bucket ∈ [bucket_from, bucket_to) → user is in that variant.
-func (srv *Server) handleExperiments(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		writeJSON(w, 405, map[string]string{"error": "method not allowed"})
-		return
-	}
-	userID, ok := srv.authService().Identify(r)
-	if !ok && !srv.authService().AuthRequired() {
-		// Legacy callers passed the identity as a query param.
-		userID = r.URL.Query().Get("user_id")
-		ok = userID != ""
-	}
-	if !ok {
-		writeJSON(w, 401, map[string]string{"error": "missing identity (Bearer token or user_id)"})
-		return
-	}
-	if srv.fb == nil {
-		writeJSON(w, 200, ExperimentsResponse{Experiments: []ExperimentResult{}})
-		return
-	}
-
-	experiments, err := srv.loadActiveExperiments(r.Context())
-	if err != nil {
-		writeJSON(w, 500, map[string]string{"error": "experiments query: " + err.Error()})
-		return
-	}
-
-	results := make([]ExperimentResult, 0, len(experiments))
-	for expID, exp := range experiments {
-		bucket := userBucket(userID, expID)
-		for _, v := range exp.Variants {
-			if bucket >= v.BucketFrom && bucket < v.BucketTo {
-				results = append(results, ExperimentResult{
-					ExperimentID: expID,
-					Variant:      v.Variant,
-					Params:       v.Params,
-				})
-				break
-			}
-		}
-	}
-	writeJSON(w, 200, ExperimentsResponse{Experiments: results})
-}
-
-// userBucket deterministically maps (user_id, experiment_id) → [0, 1).
-func userBucket(userID, experimentID string) float64 {
-	h := sha256.Sum256([]byte(userID + ":" + experimentID))
-	n := binary.BigEndian.Uint32(h[:4])
-	return float64(n) / float64(0xFFFFFFFF)
-}
-
 // handleAdminReload hot-swaps the embedding index without restarting the server.
 // After loading, UCB scores are recomputed against the new product list using
 // the current in-memory stats.
@@ -1001,7 +785,7 @@ func main() {
 	srv := &Server{
 		indexStore:          catalog.NewIndexStore(idx),
 		artifactsDir:        artifactsDir,
-		productStats:        make(map[string]ProductStats),
+		productStats:        make(map[string]events.ProductStats),
 		adminToken:      adminToken,
 		filterVtexStock: os.Getenv("FILTER_VTEX_STOCK") != "false",
 	}
@@ -1101,6 +885,7 @@ func main() {
 	srv.accounts = profile.NewAccountStore(fsClient, srv.media)
 	srv.social = social.NewService(fsClient, srv.media, srv.accounts, srv.authService())
 	srv.profiles = profile.NewAffinityStore(fsClient, profile.DefaultMaxCachedUsers)
+	srv.events = events.NewService(fsClient, srv.indexStore, srv.profiles, srv.authService())
 	srv.profileHandler = profile.NewHandler(srv.accounts, srv.profiles, srv.indexStore, srv.media, directory, dirHMACSecret)
 	if srv.fb != nil {
 		srv.profiles.StartDirtyFlushWorker(bgCtx, 10*time.Second)
@@ -1140,7 +925,8 @@ func (srv *Server) routes() *http.ServeMux {
 	// Public.
 	mux.HandleFunc("/health", srv.handleHealth)
 	mux.HandleFunc("/similar/", srv.handleSimilar)
-	mux.HandleFunc("/trends", srv.handleTrends)
+	evSvc := srv.eventsService()
+	mux.HandleFunc("/trends", evSvc.HandleTrends)
 	mux.HandleFunc("/auth/send-link", authSvc.HandleSendLink)
 	mux.HandleFunc("/auth/request-code", authSvc.HandleRequestCode)
 	mux.HandleFunc("/auth/verify-code", authSvc.HandleVerifyCode)
@@ -1172,9 +958,9 @@ func (srv *Server) routes() *http.ServeMux {
 	mux.HandleFunc("/feed", authSvc.Middleware(srv.handleFeed))
 	mux.HandleFunc("/recommend/", authSvc.Middleware(srv.handleRecommend)) // legacy /recommend/{id}
 	mux.HandleFunc("/recommend", authSvc.Middleware(srv.handleRecommend))  // new token flow
-	mux.HandleFunc("/events", authSvc.Middleware(srv.handleEvents))
-	mux.HandleFunc("/clickout", authSvc.Middleware(srv.handleClickout))
-	mux.HandleFunc("/experiments", authSvc.Middleware(srv.handleExperiments))
+	mux.HandleFunc("/events", authSvc.Middleware(evSvc.HandleEvents))
+	mux.HandleFunc("/clickout", authSvc.Middleware(evSvc.HandleClickout))
+	mux.HandleFunc("/experiments", authSvc.Middleware(evSvc.HandleExperiments))
 
 	// Auth-only.
 	profHandler := srv.profileHandler
@@ -1214,38 +1000,3 @@ func (srv *Server) routes() *http.ServeMux {
 	return mux
 }
 
-func (srv *Server) applyEventToUserProfile(ctx context.Context, uid string, ev EventInput) {
-	if srv.profiles == nil {
-		return
-	}
-	var prodEmb []float32
-	var prodName, prodBrand string
-
-	if idx := srv.getIndex(); idx != nil {
-		if pi, ok := idx.ProductMap[ev.ProductID]; ok && idx.Dims > 0 {
-			off := pi * idx.Dims
-			if off+idx.Dims <= len(idx.ProductEmb) {
-				prodEmb = idx.ProductEmb[off : off+idx.Dims]
-			}
-		}
-		if meta, ok := idx.Meta[ev.ProductID]; ok {
-			prodName = meta.Name
-			if ev.Category == "" {
-				ev.Category = meta.Category
-			}
-			if ev.Price == nil && meta.Price != nil {
-				ev.Price = meta.Price
-			}
-		}
-	}
-
-	srv.profiles.ApplyEvent(ctx, uid, profile.InteractionSignal{
-		ProductID: ev.ProductID,
-		Category:  ev.Category,
-		Kind:      ev.Kind,
-		Value:     ev.Value,
-		At:        ev.At,
-		Name:      ev.Name,
-		Price:     ev.Price,
-	}, prodEmb, prodName, prodBrand, profile.DefaultEventWeights())
-}
