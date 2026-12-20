@@ -19,12 +19,53 @@ var errNoClientLink = errors.New("no bemolClientId linked")
 // UserProfile is the users/{uid} document. JSON tags drive the /me response;
 // firestore tags drive persistence.
 type UserProfile struct {
-	UID              string    `json:"uid"                firestore:"uid"`
-	Email            string    `json:"email"              firestore:"email"`
-	BemolClientID    string    `json:"bemol_client_id"    firestore:"bemolClientId"`
-	ClientIDVerified bool      `json:"client_id_verified" firestore:"clientIdVerified"`
-	CreatedAt        time.Time `json:"created_at"         firestore:"createdAt"`
-	LastSeenAt       time.Time `json:"last_seen_at"       firestore:"lastSeenAt"`
+	UID                string    `json:"uid"                    firestore:"uid"`
+	Email              string    `json:"email"                  firestore:"email"`
+	DisplayName        string    `json:"display_name,omitempty" firestore:"displayName,omitempty"`
+	AvatarObject       string    `json:"-"                      firestore:"avatarObject,omitempty"`
+	AvatarURL          string    `json:"avatar_url,omitempty"   firestore:"-"`
+	BemolClientID      string    `json:"bemol_client_id"        firestore:"bemolClientId"`
+	ClientIDVerified   bool      `json:"client_id_verified"     firestore:"clientIdVerified"`
+	HasPurchaseHistory bool      `json:"has_purchase_history"   firestore:"-"`
+	NeedsOnboarding    bool      `json:"needs_onboarding"       firestore:"-"`
+	CreatedAt          time.Time `json:"created_at"             firestore:"createdAt"`
+	LastSeenAt         time.Time `json:"last_seen_at"           firestore:"lastSeenAt"`
+}
+
+func (srv *Server) hydrateAvatarURL(p *UserProfile) {
+	if p == nil || p.AvatarObject == "" || srv.ugc == nil {
+		return
+	}
+	if u, err := srv.ugc.signedGetURL(p.AvatarObject); err == nil {
+		p.AvatarURL = u
+	}
+}
+
+func (srv *Server) updateUserProfile(ctx context.Context, uid string, displayName *string, avatarObject *string) (*UserProfile, error) {
+	doc := srv.fb.Firestore.Collection(usersCollection).Doc(uid)
+	updates := map[string]interface{}{
+		"lastSeenAt": time.Now().UTC(),
+	}
+	if displayName != nil {
+		updates["displayName"] = *displayName
+	}
+	if avatarObject != nil {
+		updates["avatarObject"] = *avatarObject
+	}
+	if _, err := doc.Set(ctx, updates, firestore.MergeAll); err != nil {
+		return nil, err
+	}
+	snap, err := doc.Get(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var profile UserProfile
+	if err := snap.DataTo(&profile); err != nil {
+		return nil, err
+	}
+	profile.UID = uid
+	srv.hydrateAvatarURL(&profile)
+	return &profile, nil
 }
 
 // getOrCreateUser loads users/{uid}, creating it on first sign-in and bumping

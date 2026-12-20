@@ -23,6 +23,7 @@ const (
 // UCB1 (matches the previous Postgres aggregation).
 var positiveKinds = map[string]bool{
 	"like": true, "bookmark": true, "share": true, "click_out": true, "comment": true,
+	"scroll_back": true, "search_intent": true, "related_open": true,
 }
 
 // eventDoc is one interaction persisted to events/{eventId}.

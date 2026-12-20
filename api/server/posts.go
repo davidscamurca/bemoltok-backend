@@ -60,6 +60,7 @@ const (
 
 	postStatusAwaiting  = "awaiting_upload"
 	postStatusPublished = "published"
+	postStatusHidden    = "hidden"
 
 	postTypePhotos = "photos"
 	postTypeVideo  = "video"
@@ -133,6 +134,15 @@ func (u *ugcService) signedPutURL(object, contentType string) (string, error) {
 	})
 }
 
+// resolvePostMediaURL returns direct HTTPS URLs for mock posts, and signs
+// GCS object paths for real collaborator uploads.
+func (srv *Server) resolvePostMediaURL(p PostDoc, object string) (string, error) {
+	if p.IsMock && (strings.HasPrefix(object, "https://") || strings.HasPrefix(object, "http://")) {
+		return object, nil
+	}
+	return srv.ugc.signedGetURL(object)
+}
+
 func (u *ugcService) signedGetURL(object string) (string, error) {
 	return u.bucket.SignedURL(object, &storage.SignedURLOptions{
 		Scheme:         storage.SigningSchemeV4,
@@ -163,6 +173,7 @@ type PostDoc struct {
 	PublishedAt *time.Time  `firestore:"published_at,omitempty" json:"published_at,omitempty"`
 	AuthorLabel string      `firestore:"author_label,omitempty" json:"author_label,omitempty"`
 	LikeCount   int         `firestore:"like_count" json:"like_count"`
+	IsMock      bool        `firestore:"is_mock,omitempty"      json:"is_mock,omitempty"`
 
 	// Moderation schema (beta publishes immediately; fields reserved for future use).
 	ReportedCount    int        `firestore:"reported_count,omitempty"    json:"reported_count,omitempty"`
@@ -483,7 +494,7 @@ func (srv *Server) listPosts(w http.ResponseWriter, r *http.Request, uid string)
 	for _, p := range posts {
 		urls := make([]string, 0, len(p.Media))
 		for _, m := range p.Media {
-			if url, err := srv.ugc.signedGetURL(m.Object); err == nil {
+			if url, err := srv.resolvePostMediaURL(p, m.Object); err == nil {
 				urls = append(urls, url)
 			}
 		}
@@ -515,7 +526,7 @@ func (srv *Server) getPost(w http.ResponseWriter, r *http.Request, uid, postID s
 	}
 	urls := make([]string, 0, len(doc.Media))
 	for _, m := range doc.Media {
-		if url, err := srv.ugc.signedGetURL(m.Object); err == nil {
+		if url, err := srv.resolvePostMediaURL(doc, m.Object); err == nil {
 			urls = append(urls, url)
 		}
 	}

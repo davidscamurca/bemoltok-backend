@@ -157,7 +157,7 @@ func (srv *Server) listUserPosts(w http.ResponseWriter, r *http.Request, targetU
 	for _, p := range posts {
 		urls := make([]string, 0, len(p.Media))
 		for _, m := range p.Media {
-			if url, err := srv.ugc.signedGetURL(m.Object); err == nil {
+			if url, err := srv.resolvePostMediaURL(p, m.Object); err == nil {
 				urls = append(urls, url)
 			}
 		}

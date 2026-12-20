@@ -22,6 +22,17 @@ import (
 //	VTEX_APP_KEY    — X-VTEX-API-AppKey (required to enable)
 //	VTEX_APP_TOKEN  — X-VTEX-API-AppToken (required to enable)
 //	VTEX_HOST       — default bemol.vtexcommercestable.com.br
+type skuAvailability struct {
+	InStock   bool
+	Quantity  int
+	Price     float64
+	ListPrice float64
+	ImageURL  string
+	DetailURL string
+	Brand     string
+	ExpiresAt time.Time
+}
+
 type vtexCatalog struct {
 	host       string
 	appKey     string
@@ -29,6 +40,10 @@ type vtexCatalog struct {
 	client     *http.Client
 	imageMu    sync.RWMutex
 	imageCache map[string]string
+	availMu    sync.RWMutex
+	availCache map[string]skuAvailability
+	availTTL   time.Duration
+	missTTL    time.Duration
 }
 
 func newVtexCatalog() *vtexCatalog {
@@ -44,6 +59,9 @@ func newVtexCatalog() *vtexCatalog {
 		token:      tok,
 		client:     &http.Client{Timeout: 12 * time.Second},
 		imageCache: make(map[string]string),
+		availCache: make(map[string]skuAvailability),
+		availTTL:   15 * time.Minute,
+		missTTL:    30 * time.Minute,
 	}
 }
 
@@ -133,6 +151,12 @@ func (v *vtexCatalog) fetchGET(path string, query url.Values) ([]byte, int, erro
 		Path:     path,
 		RawQuery: query.Encode(),
 	}
+	if strings.HasPrefix(v.host, "http://") || strings.HasPrefix(v.host, "https://") {
+		if parsed, err := url.Parse(v.host); err == nil && parsed.Host != "" {
+			u.Scheme = parsed.Scheme
+			u.Host = parsed.Host
+		}
+	}
 	req, err := http.NewRequest(http.MethodGet, u.String(), nil)
 	if err != nil {
 		return nil, 0, err
@@ -197,32 +221,16 @@ func (v *vtexCatalog) proxyGET(w http.ResponseWriter, path string, query url.Val
 	_, _ = w.Write(body)
 }
 
-// handleCatalogSKU serves GET /catalog/sku/{refId}
-// → VTEX pvt stockkeepingunitbyalternateId/{refId}
-func (srv *Server) handleCatalogSKU(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		writeJSON(w, 405, map[string]string{"error": "method not allowed"})
-		return
-	}
-	if srv.vtex == nil {
-		writeJSON(w, 503, map[string]string{"error": "catalog not configured"})
-		return
-	}
-	refID := strings.Trim(strings.TrimPrefix(r.URL.Path, "/catalog/sku/"), "/")
-	if refID == "" || strings.Contains(refID, "/") {
-		writeJSON(w, 400, map[string]string{"error": "missing refId"})
-		return
-	}
+// resolveSKU encapsulates resolving an SKU by refId/productId,
+// matching the commercial logic used by handleCatalogSKU.
+func (srv *Server) resolveSKU(refID string) ([]byte, int, error) {
 	path := fmt.Sprintf("/api/catalog_system/pvt/sku/stockkeepingunitbyalternateId/%s", url.PathEscape(refID))
 	body, status, err := srv.vtex.fetchGET(path, nil)
 	if err != nil {
-		log.Printf("vtex sku %s: %v", refID, err)
-		writeJSON(w, 502, map[string]string{"error": "vtex unreachable"})
-		return
+		return nil, 502, err
 	}
 	if status == http.StatusOK && skuPayloadComplete(body) {
-		writeVtexBody(w, status, body)
-		return
+		return body, status, nil
 	}
 
 	// O id do recomendador ora é RefId (alternate id), ora é o productId
@@ -247,13 +255,133 @@ func (srv *Server) handleCatalogSKU(w http.ResponseWriter, r *http.Request) {
 		if status == http.StatusOK {
 			merged = mergeSKUVisuals(body, merged)
 		}
-		writeVtexBody(w, http.StatusOK, merged)
-		return
+		return merged, http.StatusOK, nil
 	}
 	if status == 0 {
 		status = http.StatusNotFound
 	}
+	return body, status, nil
+}
+
+// handleCatalogSKU serves GET /catalog/sku/{refId}
+// → VTEX pvt stockkeepingunitbyalternateId/{refId}
+func (srv *Server) handleCatalogSKU(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, 405, map[string]string{"error": "method not allowed"})
+		return
+	}
+	if srv.vtex == nil {
+		writeJSON(w, 503, map[string]string{"error": "catalog not configured"})
+		return
+	}
+	refID := strings.Trim(strings.TrimPrefix(r.URL.Path, "/catalog/sku/"), "/")
+	if refID == "" || strings.Contains(refID, "/") {
+		writeJSON(w, 400, map[string]string{"error": "missing refId"})
+		return
+	}
+	body, status, err := srv.resolveSKU(refID)
+	if err != nil {
+		log.Printf("vtex sku %s: %v", refID, err)
+		writeJSON(w, 502, map[string]string{"error": "vtex unreachable"})
+		return
+	}
 	writeVtexBody(w, status, body)
+}
+
+type catalogBatchRequest struct {
+	RefIDs []string `json:"ref_ids"`
+}
+
+// handleCatalogProductsBatch serves POST /catalog/products/batch
+// Resolves multiple SKUs in parallel with a bounded worker pool.
+func (srv *Server) handleCatalogProductsBatch(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, 405, map[string]string{"error": "method not allowed"})
+		return
+	}
+	if srv.vtex == nil {
+		writeJSON(w, 503, map[string]string{"error": "catalog not configured"})
+		return
+	}
+
+	var req catalogBatchRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+		writeJSON(w, 400, map[string]string{"error": "invalid json payload"})
+		return
+	}
+
+	if len(req.RefIDs) > 30 {
+		writeJSON(w, 400, map[string]string{"error": "max 30 ref_ids allowed"})
+		return
+	}
+
+	if len(req.RefIDs) == 0 {
+		writeJSON(w, http.StatusOK, map[string]interface{}{"products": []interface{}{}})
+		return
+	}
+
+	// Deduplicate IDs preserving order
+	seen := make(map[string]bool)
+	uniqueIDs := make([]string, 0, len(req.RefIDs))
+	for _, id := range req.RefIDs {
+		clean := strings.TrimSpace(id)
+		if clean != "" && !seen[clean] {
+			seen[clean] = true
+			uniqueIDs = append(uniqueIDs, clean)
+		}
+	}
+
+	if len(uniqueIDs) == 0 {
+		writeJSON(w, http.StatusOK, map[string]interface{}{"products": []interface{}{}})
+		return
+	}
+
+	type skuResult struct {
+		idx  int
+		body []byte
+		ok   bool
+	}
+
+	results := make([]json.RawMessage, len(uniqueIDs))
+	resChan := make(chan skuResult, len(uniqueIDs))
+	sem := make(chan struct{}, 6) // worker pool limitado a 6 goroutines simultâneas
+
+	var wg sync.WaitGroup
+	for i, id := range uniqueIDs {
+		wg.Add(1)
+		go func(index int, refID string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			body, status, err := srv.resolveSKU(refID)
+			if err == nil && status == http.StatusOK && len(body) > 0 {
+				resChan <- skuResult{idx: index, body: body, ok: true}
+			} else {
+				resChan <- skuResult{idx: index, ok: false}
+			}
+		}(i, id)
+	}
+
+	wg.Wait()
+	close(resChan)
+
+	for res := range resChan {
+		if res.ok {
+			results[res.idx] = res.body
+		}
+	}
+
+	products := make([]json.RawMessage, 0, len(results))
+	for _, prod := range results {
+		if len(prod) > 0 {
+			products = append(products, prod)
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"products": products,
+	})
 }
 
 func writeVtexBody(w http.ResponseWriter, status int, body []byte) {
@@ -511,4 +639,225 @@ func (srv *Server) handleCatalogSearch(w http.ResponseWriter, r *http.Request) {
 		upstream.Set(key, v)
 	}
 	srv.vtex.proxyGET(w, "/api/catalog_system/pub/products/search/", upstream)
+}
+
+func parseSearchAvailability(body []byte, requested map[string]struct{}) map[string]skuAvailability {
+	out := make(map[string]skuAvailability)
+	var list []map[string]interface{}
+	if err := json.Unmarshal(body, &list); err != nil || len(list) == 0 {
+		return out
+	}
+
+	for _, product := range list {
+		var matchedIDs []string
+		for refID := range requested {
+			if searchProductMatchesRef(product, refID) {
+				matchedIDs = append(matchedIDs, refID)
+			}
+		}
+		if len(matchedIDs) == 0 {
+			continue
+		}
+
+		images := searchImageURLs(product)
+		firstImg := ""
+		if len(images) > 0 {
+			firstImg = images[0]
+		}
+		link, _ := product["link"].(string)
+		detailURL := storePathFromLink(link)
+		brand, _ := product["brand"].(string)
+
+		var price, listPrice float64
+		var qty int
+		var isAvailable bool
+
+		if items, ok := product["items"].([]interface{}); ok && len(items) > 0 {
+			if firstItem, ok := items[0].(map[string]interface{}); ok {
+				if sellers, ok := firstItem["sellers"].([]interface{}); ok && len(sellers) > 0 {
+					if firstSeller, ok := sellers[0].(map[string]interface{}); ok {
+						for _, offKey := range []string{"commertialOffer", "CommertialOffer"} {
+							if offer, ok := firstSeller[offKey].(map[string]interface{}); ok {
+								if av, ok := offer["IsAvailable"].(bool); ok {
+									isAvailable = av
+								}
+								if q, ok := offer["AvailableQuantity"].(float64); ok {
+									qty = int(q)
+								}
+								if p, ok := offer["Price"].(float64); ok {
+									price = p
+								}
+								if lp, ok := offer["ListPrice"].(float64); ok {
+									listPrice = lp
+								}
+								break
+							}
+						}
+					}
+				}
+			}
+		}
+
+		entry := skuAvailability{
+			InStock:   isAvailable && qty > 0 && price > 0,
+			Quantity:  qty,
+			Price:     price,
+			ListPrice: listPrice,
+			ImageURL:  firstImg,
+			DetailURL: detailURL,
+			Brand:     strings.TrimSpace(brand),
+		}
+		for _, id := range matchedIDs {
+			out[id] = entry
+		}
+	}
+	return out
+}
+
+// KnownUnavailableSet returns a lock-free snapshot of SKUs currently cached
+// as out-of-stock / missing / imageless so the ranker can skip them during
+// candidate scoring instead of repeatedly wasting top-K slots on dead SKUs.
+func (v *vtexCatalog) KnownUnavailableSet() map[string]struct{} {
+	if v == nil {
+		return nil
+	}
+	now := time.Now()
+	v.availMu.RLock()
+	out := make(map[string]struct{}, len(v.availCache)/2)
+	for id, entry := range v.availCache {
+		if (!entry.InStock || entry.Price <= 0 || entry.ImageURL == "") && now.Before(entry.ExpiresAt) {
+			out[id] = struct{}{}
+		}
+	}
+	v.availMu.RUnlock()
+	return out
+}
+
+func (v *vtexCatalog) resolveAvailabilityBatch(refIDs []string) map[string]skuAvailability {
+	result := make(map[string]skuAvailability, len(refIDs))
+	if v == nil || len(refIDs) == 0 {
+		return result
+	}
+
+	availTTL := v.availTTL
+	if availTTL <= 0 {
+		availTTL = 15 * time.Minute
+	}
+	missTTL := v.missTTL
+	if missTTL <= 0 {
+		missTTL = 30 * time.Minute
+	}
+
+	now := time.Now()
+	seen := make(map[string]struct{}, len(refIDs))
+	var misses []string
+
+	v.availMu.RLock()
+	for _, raw := range refIDs {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+
+		if v.availCache != nil {
+			if cached, ok := v.availCache[id]; ok && now.Before(cached.ExpiresAt) {
+				result[id] = cached
+				continue
+			}
+		}
+		misses = append(misses, id)
+	}
+	v.availMu.RUnlock()
+
+	if len(misses) == 0 {
+		return result
+	}
+
+	const chunkSize = 15
+	var chunks [][]string
+	for i := 0; i < len(misses); i += chunkSize {
+		end := i + chunkSize
+		if end > len(misses) {
+			end = len(misses)
+		}
+		chunks = append(chunks, misses[i:end])
+	}
+
+	var resMu sync.Mutex
+	sem := make(chan struct{}, 4)
+	var wg sync.WaitGroup
+
+	for _, chunk := range chunks {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(chunk []string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+
+			reqSet := make(map[string]struct{}, len(chunk))
+			qRef := url.Values{}
+			qRef.Set("_from", "0")
+			qRef.Set("_to", "49")
+			for _, id := range chunk {
+				reqSet[id] = struct{}{}
+				qRef.Add("fq", "alternateIds_RefId:"+id)
+			}
+
+			resolved := make(map[string]skuAvailability)
+			if body, status, err := v.fetchGET("/api/catalog_system/pub/products/search/", qRef); err == nil && (status == http.StatusOK || status == http.StatusPartialContent) {
+				for id, entry := range parseSearchAvailability(body, reqSet) {
+					resolved[id] = entry
+				}
+			}
+
+			var stillMissing []string
+			for _, id := range chunk {
+				if _, ok := resolved[id]; !ok {
+					stillMissing = append(stillMissing, id)
+				}
+			}
+			if len(stillMissing) > 0 {
+				missSet := make(map[string]struct{}, len(stillMissing))
+				qPid := url.Values{}
+				qPid.Set("_from", "0")
+				qPid.Set("_to", "49")
+				for _, id := range stillMissing {
+					missSet[id] = struct{}{}
+					qPid.Add("fq", "productId:"+id)
+				}
+				if body, status, err := v.fetchGET("/api/catalog_system/pub/products/search/", qPid); err == nil && (status == http.StatusOK || status == http.StatusPartialContent) {
+					for id, entry := range parseSearchAvailability(body, missSet) {
+						resolved[id] = entry
+					}
+				}
+			}
+
+			expNow := time.Now()
+			v.availMu.Lock()
+			if v.availCache == nil {
+				v.availCache = make(map[string]skuAvailability)
+			}
+			for _, id := range chunk {
+				entry, ok := resolved[id]
+				if !ok || !entry.InStock || entry.Price <= 0 || entry.ImageURL == "" {
+					entry.InStock = false
+					entry.ExpiresAt = expNow.Add(missTTL)
+				} else {
+					entry.ExpiresAt = expNow.Add(availTTL)
+				}
+				v.availCache[id] = entry
+				resMu.Lock()
+				result[id] = entry
+				resMu.Unlock()
+			}
+			v.availMu.Unlock()
+		}(chunk)
+	}
+	wg.Wait()
+
+	return result
 }

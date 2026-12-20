@@ -78,6 +78,19 @@ type requestCodeRequest struct {
 // validation, X-App-Key gate and rate limiting, and always answers 204 so it
 // never reveals whether an email is registered.
 func (srv *Server) handleRequestCode(w http.ResponseWriter, r *http.Request) {
+	srv.requestCodeCore(w, r, false)
+}
+
+func (srv *Server) handleAdminRequestCode(w http.ResponseWriter, r *http.Request) {
+	applyCORSHeaders(w)
+	if r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	srv.requestCodeCore(w, r, true)
+}
+
+func (srv *Server) requestCodeCore(w http.ResponseWriter, r *http.Request, adminFlow bool) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, 405, map[string]string{"error": "method not allowed"})
 		return
@@ -86,7 +99,7 @@ func (srv *Server) handleRequestCode(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 503, map[string]string{"error": "otp not configured"})
 		return
 	}
-	if !srv.sendLink.authorizeAppKey(r) {
+	if !adminFlow && !srv.sendLink.authorizeAppKey(r) {
 		writeJSON(w, 401, map[string]string{"error": "unauthorized"})
 		return
 	}
@@ -102,6 +115,10 @@ func (srv *Server) handleRequestCode(w http.ResponseWriter, r *http.Request) {
 	}
 	if srv.allowedEmailDomain != "" && !emailInDomain(email, srv.allowedEmailDomain) {
 		writeJSON(w, 403, map[string]string{"error": "email domain not allowed"})
+		return
+	}
+	if adminFlow && !srv.isAdmin(r.Context(), "", email) {
+		writeJSON(w, 403, map[string]string{"error": "email is not an authorized administrator"})
 		return
 	}
 	if !srv.sendLink.limiter.allow(email, clientIP(r)) {
@@ -151,6 +168,19 @@ type verifyCodeResponse struct {
 // token for the email's (get-or-created) user. The app exchanges it via
 // signInWithCustomToken to obtain the same ID Token used by every other route.
 func (srv *Server) handleVerifyCode(w http.ResponseWriter, r *http.Request) {
+	srv.verifyCodeCore(w, r, false)
+}
+
+func (srv *Server) handleAdminVerifyCode(w http.ResponseWriter, r *http.Request) {
+	applyCORSHeaders(w)
+	if r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	srv.verifyCodeCore(w, r, true)
+}
+
+func (srv *Server) verifyCodeCore(w http.ResponseWriter, r *http.Request, adminFlow bool) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, 405, map[string]string{"error": "method not allowed"})
 		return
@@ -159,7 +189,7 @@ func (srv *Server) handleVerifyCode(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 503, map[string]string{"error": "otp not configured"})
 		return
 	}
-	if !srv.sendLink.authorizeAppKey(r) {
+	if !adminFlow && !srv.sendLink.authorizeAppKey(r) {
 		writeJSON(w, 401, map[string]string{"error": "unauthorized"})
 		return
 	}
@@ -176,6 +206,10 @@ func (srv *Server) handleVerifyCode(w http.ResponseWriter, r *http.Request) {
 	}
 	if srv.allowedEmailDomain != "" && !emailInDomain(email, srv.allowedEmailDomain) {
 		writeJSON(w, 403, map[string]string{"error": "email domain not allowed"})
+		return
+	}
+	if adminFlow && !srv.isAdmin(r.Context(), "", email) {
+		writeJSON(w, 403, map[string]string{"error": "email is not an authorized administrator"})
 		return
 	}
 

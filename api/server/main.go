@@ -12,11 +12,13 @@ import (
 	"math"
 	"net/http"
 	"os"
+	"os/signal"
 	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unsafe"
 )
@@ -186,7 +188,12 @@ type Server struct {
 
 	// vtex proxies catalog SKU/search so AppKey/AppToken stay server-side.
 	// nil when VTEX_APP_KEY / VTEX_APP_TOKEN are unset (catalog routes → 503).
-	vtex *vtexCatalog
+	vtex            *vtexCatalog
+	filterVtexStock bool
+
+	// besearch proxies /besearch/v1/* to Bemol's BeSearch APIM using Entra ID
+	// client_credentials OAuth2 + Ocp-Apim-Subscription-Key (all server-side).
+	besearch *besearchClient
 
 	// commentStoreOverride allows in-memory comment persistence in tests.
 	// nil means use Firestore via srv.fb.
@@ -195,6 +202,15 @@ type Server struct {
 	// uid → bemolClientId cache to avoid a Firestore read per /recommend.
 	clientIDMu    sync.RWMutex
 	clientIDCache map[string]string
+
+	// Remote recommender configuration runtime and cache
+	recRuntime recommenderRuntime
+
+	// v2 real-time user affinity profiles (RAM LRU + Firestore write-behind)
+	profiles *UserProfileStore
+
+	// v2 merchandising rules engine (inverted index + pre-compiled vectors)
+	merch *MerchandisingEngine
 }
 
 // ── Scored + min-heap ─────────────────────────────────────────────────────────
@@ -401,9 +417,15 @@ func loadIndex(dir string) (*Index, error) {
 // ── UCB1 ──────────────────────────────────────────────────────────────────────
 
 // buildUCBScores computes a UCB1 exploration bonus for every product, aligned
-// with the productIDs slice. Products with >= ucbWarmThreshold impressions get
+// with the productIDs slice. Products with >= warmThreshold impressions get
 // 0 (warm); unseen products get 1 (maximum exploration).
-func buildUCBScores(productIDs []string, stats map[string]ProductStats, total int64) []float32 {
+func buildUCBScores(productIDs []string, stats map[string]ProductStats, total int64, c float32, warmThreshold int64) []float32 {
+	if c < 0 {
+		c = ucbC
+	}
+	if warmThreshold <= 0 {
+		warmThreshold = ucbWarmThreshold
+	}
 	scores := make([]float32, len(productIDs))
 	logTotal := float32(math.Log(float64(total + 1)))
 	for i, pid := range productIDs {
@@ -412,12 +434,12 @@ func buildUCBScores(productIDs []string, stats map[string]ProductStats, total in
 			scores[i] = 1.0
 			continue
 		}
-		if s.Impressions >= ucbWarmThreshold {
+		if s.Impressions >= warmThreshold {
 			scores[i] = 0.0
 			continue
 		}
 		mean := float32(s.PositiveSignals / float64(s.Impressions))
-		explore := ucbC * float32(math.Sqrt(float64(logTotal)/float64(s.Impressions)))
+		explore := c * float32(math.Sqrt(float64(logTotal)/float64(s.Impressions)))
 		scores[i] = mean + explore
 	}
 	return scores
@@ -442,7 +464,11 @@ func (srv *Server) refreshStats() error {
 	productIDs := srv.idx.ProductIDs
 	srv.idxMu.RUnlock()
 
-	ucb := buildUCBScores(productIDs, stats, totalImpressions)
+	recCfg := srv.GetActiveRecommenderConfig()
+	c := recCfg.Recommendation.UcbC
+	warm := recCfg.Recommendation.UcbWarmThreshold
+
+	ucb := buildUCBScores(productIDs, stats, totalImpressions, c, warm)
 
 	srv.statsMu.Lock()
 	srv.productStats = stats
@@ -456,14 +482,18 @@ func (srv *Server) refreshStats() error {
 	return nil
 }
 
-func (srv *Server) startStatsRefresh(interval time.Duration) {
+func (srv *Server) startStatsRefresh() {
 	go func() {
 		if err := srv.refreshStats(); err != nil {
 			log.Printf("Initial stats refresh failed: %v", err)
 		}
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
-		for range ticker.C {
+		for {
+			recCfg := srv.GetActiveRecommenderConfig()
+			intervalSec := recCfg.Recommendation.StatsRefreshSeconds
+			if intervalSec < MinStatsRefreshSeconds {
+				intervalSec = int(statsRefreshRate / time.Second)
+			}
+			time.Sleep(time.Duration(intervalSec) * time.Second)
 			if err := srv.refreshStats(); err != nil {
 				log.Printf("Stats refresh error: %v", err)
 			}
@@ -501,8 +531,16 @@ func (srv *Server) Recommend(clientID string, k int) ([]Recommendation, error) {
 	dims := idx.Dims
 	query := idx.ClientEmb[ci*dims : (ci+1)*dims : (ci+1)*dims]
 	nProducts := len(idx.ProductIDs)
-	alpha := idx.Alpha
+	recCfg := srv.GetActiveRecommenderConfig()
+	alpha := recCfg.Recommendation.HybridAlpha
+	if alpha <= 0 || alpha > 1 {
+		alpha = idx.Alpha
+	}
 	beta := float32(1.0) - alpha
+	gamma := recCfg.Recommendation.UcbGamma
+	if gamma < 0 {
+		gamma = ucbGamma
+	}
 	prodEmb := idx.ProductEmb
 	prodPop := idx.ProductPop
 
@@ -551,7 +589,7 @@ func (srv *Server) Recommend(clientID string, k int) ([]Recommendation, error) {
 
 				score := alpha*dot + beta*prodPop[i]
 				if hasUCB {
-					score += ucbGamma * ucbScores[i]
+					score += gamma * ucbScores[i]
 				}
 				h.push(scored{idx: i, score: score})
 			}
@@ -806,13 +844,49 @@ func (srv *Server) handleSimilar(w http.ResponseWriter, r *http.Request) {
 	}
 
 	t := time.Now()
-	sims, err := srv.Similar(productID, k)
-	latency := float64(time.Since(t).Microseconds()) / 1000.0
+	fetchK := k
+	if srv.vtex != nil && srv.filterVtexStock {
+		fetchK = k * 5
+		if fetchK < 50 {
+			fetchK = 50
+		}
+		if fetchK > 150 {
+			fetchK = 150
+		}
+	}
 
+	sims, err := srv.Similar(productID, fetchK)
 	if err != nil {
 		writeJSON(w, 404, map[string]string{"error": err.Error()})
 		return
 	}
+
+	if srv.vtex != nil && srv.filterVtexStock && len(sims) > 0 {
+		refIDs := make([]string, len(sims))
+		for i, s := range sims {
+			refIDs[i] = s.ProductID
+		}
+		availMap := srv.vtex.resolveAvailabilityBatch(refIDs)
+		filtered := make([]Recommendation, 0, k)
+		for _, s := range sims {
+			avail, ok := availMap[s.ProductID]
+			if !ok || !avail.InStock || avail.Price <= 0 || avail.ImageURL == "" {
+				continue
+			}
+			p := avail.Price
+			s.Price = &p
+			s.Rank = len(filtered) + 1
+			filtered = append(filtered, s)
+			if len(filtered) >= k {
+				break
+			}
+		}
+		sims = filtered
+	} else if len(sims) > k {
+		sims = sims[:k]
+	}
+
+	latency := float64(time.Since(t).Microseconds()) / 1000.0
 	writeJSON(w, 200, SimilarResponse{
 		ProductID: productID,
 		Similar:   sims,
@@ -875,6 +949,7 @@ func (srv *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		if err := srv.incrementProductStats(ctx, ev.ProductID, ev.Kind, ev.Value); err != nil {
 			log.Printf("product_stats increment error (product=%s): %v", ev.ProductID, err)
 		}
+		srv.applyEventToUserProfile(ctx, userID, ev)
 	}
 
 	writeJSON(w, 200, map[string]int{"inserted": inserted})
@@ -923,6 +998,7 @@ func (srv *Server) handleClickout(w http.ResponseWriter, r *http.Request) {
 		if err := srv.incrementProductStats(ctx, ev.ProductID, ev.Kind, ev.Value); err != nil {
 			log.Printf("clickout stats increment error: %v", err)
 		}
+		srv.applyEventToUserProfile(ctx, userID, ev)
 	}
 	writeJSON(w, 200, map[string]interface{}{"status": "ok", "recorded": created})
 }
@@ -1033,7 +1109,147 @@ func (srv *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 			profile = linked
 		}
 	}
+
+	var hasHistory bool
+	srv.idxMu.RLock()
+	if srv.idx != nil && profile.BemolClientID != "" {
+		_, hasHistory = srv.idx.ClientMap[profile.BemolClientID]
+	}
+	srv.idxMu.RUnlock()
+	profile.HasPurchaseHistory = hasHistory
+
+	srv.hydrateAvatarURL(profile)
+
+	if srv.profiles != nil {
+		up := srv.profiles.GetOrLoad(r.Context(), uid)
+		profile.NeedsOnboarding = !up.OnboardingCompleted
+	} else {
+		profile.NeedsOnboarding = true
+	}
+
 	writeJSON(w, 200, profile)
+}
+
+type onboardingCategoryItem struct {
+	ID           string `json:"id"`
+	Label        string `json:"label"`
+	ProductCount int    `json:"product_count"`
+}
+
+func (srv *Server) handleOnboardingCategories(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, 405, map[string]string{"error": "method not allowed"})
+		return
+	}
+	srv.idxMu.RLock()
+	idx := srv.idx
+	srv.idxMu.RUnlock()
+	if idx == nil {
+		writeJSON(w, 200, map[string]interface{}{"categories": []onboardingCategoryItem{}})
+		return
+	}
+
+	type catAgg struct {
+		label string
+		count int
+		pop   float64
+	}
+	agg := make(map[string]*catAgg)
+	for i, pid := range idx.ProductIDs {
+		pm := idx.Meta[pid]
+		raw := strings.TrimSpace(pm.Category)
+		if raw == "" {
+			continue
+		}
+		key := strings.ToLower(raw)
+		entry, ok := agg[key]
+		if !ok {
+			entry = &catAgg{label: categoryDisplayName(raw)}
+			agg[key] = entry
+		}
+		entry.count++
+		if i < len(idx.ProductPop) {
+			entry.pop += float64(idx.ProductPop[i])
+		}
+	}
+
+	// Curated Bemol retail categories first (using human-readable names),
+	// falling back to any non-numeric categories present in custom/test catalogs.
+	seen := make(map[string]struct{})
+	list := make([]onboardingCategoryItem, 0, 20)
+	for _, code := range onboardingCategoryOrder {
+		if a, ok := agg[code]; ok && a.count > 0 {
+			seen[code] = struct{}{}
+			list = append(list, onboardingCategoryItem{
+				ID:           code,
+				Label:        a.label,
+				ProductCount: a.count,
+			})
+		}
+	}
+	if len(list) == 0 {
+		for id, a := range agg {
+			if _, ok := seen[id]; ok {
+				continue
+			}
+			list = append(list, onboardingCategoryItem{
+				ID:           id,
+				Label:        a.label,
+				ProductCount: a.count,
+			})
+		}
+		sort.Slice(list, func(i, j int) bool {
+			if list[i].ProductCount != list[j].ProductCount {
+				return list[i].ProductCount > list[j].ProductCount
+			}
+			return list[i].Label < list[j].Label
+		})
+	}
+	if len(list) > 20 {
+		list = list[:20]
+	}
+	writeJSON(w, 200, map[string]interface{}{"categories": list})
+}
+
+type setInterestsRequest struct {
+	Categories []string `json:"categories"`
+	Skipped    bool     `json:"skipped"`
+}
+
+func (srv *Server) handleSetInterests(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, 405, map[string]string{"error": "method not allowed"})
+		return
+	}
+	uid, ok := uidFromContext(r.Context())
+	if !ok {
+		writeJSON(w, 401, map[string]string{"error": "authentication required"})
+		return
+	}
+	var req setInterestsRequest
+	if !decodeJSONBody(w, r, &req) {
+		return
+	}
+	if srv.profiles == nil {
+		srv.profiles = NewUserProfileStore(nil, defaultMaxCachedUsers)
+	}
+
+	var centroid []float32
+	if !req.Skipped && len(req.Categories) > 0 {
+		centroid = srv.computeCategoryCentroid(req.Categories)
+	}
+	updated := srv.profiles.SetInterests(r.Context(), uid, req.Categories, req.Skipped, centroid, 6.0)
+	_ = srv.profiles.FlushDirty(r.Context())
+
+	var prefs []string
+	if updated != nil {
+		prefs = updated.PreferredCategories
+	}
+	writeJSON(w, 200, map[string]interface{}{
+		"status":               "ok",
+		"onboarding_completed": true,
+		"preferred_categories": prefs,
+	})
 }
 
 type clientIDRequest struct {
@@ -1120,7 +1336,8 @@ func (srv *Server) handleAdminReload(w http.ResponseWriter, r *http.Request) {
 	total := srv.totalImpressions
 	srv.statsMu.RUnlock()
 
-	newUCB := buildUCBScores(newIdx.ProductIDs, stats, total)
+	recCfg := srv.GetActiveRecommenderConfig()
+	newUCB := buildUCBScores(newIdx.ProductIDs, stats, total, recCfg.Recommendation.UcbC, recCfg.Recommendation.UcbWarmThreshold)
 
 	srv.idxMu.Lock()
 	srv.idx = newIdx
@@ -1129,6 +1346,10 @@ func (srv *Server) handleAdminReload(w http.ResponseWriter, r *http.Request) {
 	srv.statsMu.Lock()
 	srv.ucbScores = newUCB
 	srv.statsMu.Unlock()
+
+	if srv.merch != nil {
+		srv.merch.BuildIndexes(newIdx)
+	}
 
 	elapsed := time.Since(t0)
 	log.Printf("Admin reload complete in %v: %d clients, %d products",
@@ -1171,7 +1392,10 @@ func main() {
 		allowedEmailDomain:  os.Getenv("ALLOWED_EMAIL_DOMAIN"),
 		adminToken:          os.Getenv("ADMIN_TOKEN"),
 		directoryHMACSecret: os.Getenv("DIRECTORY_HMAC_SECRET"),
+		filterVtexStock:     os.Getenv("FILTER_VTEX_STOCK") != "false",
 	}
+	srv.profiles = NewUserProfileStore(nil, defaultMaxCachedUsers)
+	srv.merch = NewMerchandisingEngine(idx)
 
 	// Email→ID_CLIENTE directory (hashed artifact). Optional: absence just
 	// disables auto-link. Path defaults to <artifacts>/email_cli.hashed.csv.
@@ -1200,6 +1424,13 @@ func main() {
 		log.Printf("VTEX catalog proxy disabled (VTEX_APP_KEY/TOKEN unset)")
 	}
 
+	// BeSearch APIM proxy (OAuth2 Entra ID + Subscription Key).
+	if srv.besearch = newBesearchClientFromEnv(); srv.besearch != nil {
+		log.Printf("BeSearch APIM proxy enabled (base=%s)", srv.besearch.baseURL)
+	} else {
+		log.Printf("BeSearch APIM proxy disabled (BESEARCH_* env vars incomplete)")
+	}
+
 	// Firebase (Auth + Firestore). Optional in degraded/local mode: when it
 	// cannot be initialized the server still serves recommendations, but /me
 	// and token verification are unavailable. If AUTH_REQUIRED=true the absence
@@ -1215,7 +1446,7 @@ func main() {
 			srv.authRequired, srv.allowedEmailDomain)
 		// UCB1 stats are sourced from Firestore (product_stats), maintained
 		// inline by handleEvents/handleClickout.
-		srv.startStatsRefresh(statsRefreshRate)
+		srv.startStatsRefresh()
 
 		// UGC posts (photos/video). Optional: disabled if the bucket or the URL
 		// signer SA cannot be resolved. Signing uses IAM signBlob (no key file),
@@ -1233,6 +1464,20 @@ func main() {
 		}
 	}
 
+	// Recommender remote configuration initialization & Cloud Run background convergence syncer.
+	srv.initRecommenderConfig(context.Background())
+	srv.startRecommenderConfigSyncer(30 * time.Second)
+
+	bgCtx, bgCancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer bgCancel()
+	if srv.fb != nil {
+		srv.profiles = NewUserProfileStore(srv.fb.Firestore, defaultMaxCachedUsers)
+		srv.profiles.StartDirtyFlushWorker(bgCtx, 10*time.Second)
+		if srv.merch != nil {
+			srv.merch.StartSync(bgCtx, srv.fb.Firestore)
+		}
+	}
+
 	mux := http.NewServeMux()
 	// Public.
 	mux.HandleFunc("/health", srv.handleHealth)
@@ -1241,7 +1486,28 @@ func main() {
 	mux.HandleFunc("/auth/send-link", srv.handleSendLink)
 	mux.HandleFunc("/auth/request-code", srv.handleRequestCode)
 	mux.HandleFunc("/auth/verify-code", srv.handleVerifyCode)
+	mux.HandleFunc("/admin/auth/request-code", srv.handleAdminRequestCode)
+	mux.HandleFunc("/admin/auth/verify-code", srv.handleAdminVerifyCode)
 	mux.HandleFunc("/admin/reload", srv.handleAdminReload)
+
+	// Public / Client configuration endpoints.
+	mux.HandleFunc("/config/weights", srv.handleConfigWeights)
+	mux.HandleFunc("/config/recommender", srv.handleConfigRecommender)
+
+	// Admin remote config & audit endpoints (protected by requireAdmin).
+	mux.HandleFunc("/admin/recommender/configs", srv.requireAdmin(srv.handleAdminRecommenderConfigs))
+	mux.HandleFunc("/admin/recommender/configs/", srv.requireAdmin(srv.handleAdminRecommenderConfigsSub))
+	mux.HandleFunc("/admin/recommender/audit", srv.requireAdmin(srv.handleAdminRecommenderAudit))
+	mux.HandleFunc("/admin/weights/configs", srv.requireAdmin(srv.handleAdminWeightsConfigs))
+	mux.HandleFunc("/admin/weights/configs/", srv.requireAdmin(srv.handleAdminWeightsConfigsSub))
+	mux.HandleFunc("/admin/merchandising/rules", srv.requireAdmin(srv.handleAdminMerchandisingRules))
+	mux.HandleFunc("/admin/merchandising/rules/", srv.requireAdmin(srv.handleAdminMerchandisingRulesSub))
+	mux.HandleFunc("/admin/merchandising/preview", srv.requireAdmin(srv.handleAdminMerchandisingPreview))
+	mux.HandleFunc("/admin/metrics/pilot", srv.requireAdmin(srv.handleAdminPilotMetrics))
+	mux.HandleFunc("/admin/mock-posts", srv.requireAdmin(srv.handleAdminMockPosts))
+	mux.HandleFunc("/admin/mock-posts/", srv.requireAdmin(srv.handleAdminMockPostsSub))
+	mux.HandleFunc("/admin/diagnostics/integrations", srv.requireAdmin(srv.handleAdminDiagnosticsIntegrations))
+	mux.HandleFunc("/admin/diagnostics/besearch-probe", srv.requireAdmin(srv.handleAdminBesearchProbe))
 
 	// Identity-aware routes. authMiddleware verifies a Bearer token when present
 	// and, while authRequired=false, lets legacy (X-User-Id / path) requests pass.
@@ -1254,7 +1520,11 @@ func main() {
 
 	// Auth-only.
 	mux.HandleFunc("/me", srv.authMiddleware(srv.handleMe))
+	mux.HandleFunc("/me/profile", srv.authMiddleware(srv.handleUpdateProfile))
+	mux.HandleFunc("/me/avatar-upload-url", srv.authMiddleware(srv.handleAvatarUploadURL))
 	mux.HandleFunc("/me/client-id", srv.authMiddleware(srv.handleSetClientID))
+	mux.HandleFunc("/me/interests", srv.authMiddleware(srv.handleSetInterests))
+	mux.HandleFunc("/onboarding/categories", srv.authMiddleware(srv.handleOnboardingCategories))
 	mux.HandleFunc("/me/likes", srv.authMiddleware(srv.handleMeLikes))
 	mux.HandleFunc("/me/likes/", srv.authMiddleware(srv.handleMeLikes))
 	mux.HandleFunc("/me/bookmarks", srv.authMiddleware(srv.handleMeBookmarks))
@@ -1267,12 +1537,65 @@ func main() {
 	mux.HandleFunc("/posts/", srv.authMiddleware(srv.handlePostsSub))
 
 	// VTEX catalog proxy (auth-only). Keys stay on the BFF; the app uses Bearer.
+	mux.HandleFunc("/catalog/products/batch", srv.authMiddleware(srv.handleCatalogProductsBatch))
 	mux.HandleFunc("/catalog/sku/", srv.authMiddleware(srv.handleCatalogSKU))
 	mux.HandleFunc("/catalog/search", srv.authMiddleware(srv.handleCatalogSearch))
+
+	// BeSearch APIM proxy (auth-only). Entra ID + APIM keys stay on the BFF.
+	mux.HandleFunc("/besearch/v1/", srv.authMiddleware(srv.handleBesearchProxy))
 
 	// Public user profiles (auth-only).
 	mux.HandleFunc("/users/", srv.authMiddleware(srv.handleUsersSub))
 
+	httpSrv := &http.Server{
+		Addr:    ":" + port,
+		Handler: mux,
+	}
+	go func() {
+		<-bgCtx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if srv.profiles != nil {
+			n := srv.profiles.FlushDirty(shutdownCtx)
+			log.Printf("Graceful shutdown: flushed %d dirty user profiles", n)
+		}
+		if err := httpSrv.Shutdown(shutdownCtx); err != nil {
+			log.Printf("HTTP server shutdown error: %v", err)
+		}
+	}()
+
 	log.Printf("Server listening on :%s", port)
-	log.Fatal(http.ListenAndServe(":"+port, mux))
+	if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Fatal(err)
+	}
+}
+
+func (srv *Server) applyEventToUserProfile(ctx context.Context, uid string, ev EventInput) {
+	if srv.profiles == nil {
+		return
+	}
+	var prodEmb []float32
+	var prodName, prodBrand string
+
+	srv.idxMu.RLock()
+	if srv.idx != nil {
+		if pi, ok := srv.idx.ProductMap[ev.ProductID]; ok && srv.idx.Dims > 0 {
+			off := pi * srv.idx.Dims
+			if off+srv.idx.Dims <= len(srv.idx.ProductEmb) {
+				prodEmb = srv.idx.ProductEmb[off : off+srv.idx.Dims]
+			}
+		}
+		if meta, ok := srv.idx.Meta[ev.ProductID]; ok {
+			prodName = meta.Name
+			if ev.Category == "" {
+				ev.Category = meta.Category
+			}
+			if ev.Price == nil && meta.Price != nil {
+				ev.Price = meta.Price
+			}
+		}
+	}
+	srv.idxMu.RUnlock()
+
+	srv.profiles.ApplyEvent(ctx, uid, ev, prodEmb, prodName, prodBrand, DefaultEventWeights())
 }
