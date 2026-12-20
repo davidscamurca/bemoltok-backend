@@ -10,11 +10,11 @@ import (
 	"strings"
 	"time"
 
-	"cloud.google.com/go/firestore"
 
 	"github.com/bemol/bmltok-api/internal/auth"
 	"github.com/bemol/bmltok-api/internal/catalog"
 	"github.com/bemol/bmltok-api/internal/profile"
+	"github.com/bemol/bmltok-api/internal/social"
 )
 
 const (
@@ -67,7 +67,7 @@ type feedResponse struct {
 }
 
 type eligiblePost struct {
-	doc         PostDoc
+	doc         social.PostDoc
 	mediaURLs   []string
 	eligibility string
 	authorLabel string
@@ -389,26 +389,19 @@ func productSnapshotUsable(s feedProductSnapshot) bool {
 }
 
 func (srv *Server) loadEligiblePosts(ctx context.Context, pool, similar map[string]struct{}) ([]eligiblePost, error) {
-	if srv.ugc == nil {
+	socSvc := srv.socialService()
+	if !socSvc.UGCEnabled() {
 		return nil, nil
 	}
-	iter := srv.ugc.fs.Collection(postsCollection).
-		Where("status", "==", postStatusPublished).
-		Limit(feedMaxPostsScan).
-		Documents(ctx)
-	docs, err := iter.GetAll()
+	posts, err := socSvc.ListPublishedPosts(ctx, feedMaxPostsScan)
 	if err != nil {
 		return nil, err
 	}
-	authorLabels := srv.loadAuthorLabels(ctx, docs)
+	authorLabels := srv.loadAuthorLabelsFromPosts(ctx, posts)
 	var postAvail map[string]catalog.SKUAvailability
 	if srv.vtex != nil && srv.filterVtexStock {
 		var postRefIDs []string
-		for _, d := range docs {
-			var p PostDoc
-			if err := d.DataTo(&p); err != nil {
-				continue
-			}
+		for _, p := range posts {
 			if _, ok := pool[p.ProductID]; ok || p.IsMock {
 				postRefIDs = append(postRefIDs, p.ProductID)
 			} else if _, ok := similar[p.ProductID]; ok {
@@ -421,11 +414,7 @@ func (srv *Server) loadEligiblePosts(ctx context.Context, pool, similar map[stri
 	}
 
 	out := make([]eligiblePost, 0)
-	for _, d := range docs {
-		var p PostDoc
-		if err := d.DataTo(&p); err != nil {
-			continue
-		}
+	for _, p := range posts {
 		eligibility := ""
 		if _, ok := pool[p.ProductID]; ok {
 			eligibility = "pool"
@@ -449,12 +438,7 @@ func (srv *Server) loadEligiblePosts(ctx context.Context, pool, similar map[stri
 		if !productSnapshotUsable(snap) {
 			continue
 		}
-		urls := make([]string, 0, len(p.Media))
-		for _, m := range p.Media {
-			if url, err := srv.resolvePostMediaURL(p, m.Object); err == nil {
-				urls = append(urls, url)
-			}
-		}
+		urls := socSvc.SignedMediaURLs(p)
 		if len(urls) == 0 {
 			continue
 		}
@@ -503,26 +487,19 @@ func sortEligiblePosts(out []eligiblePost) {
 	})
 }
 
-func (srv *Server) loadAuthorLabels(ctx context.Context, docs []*firestore.DocumentSnapshot) map[string]string {
+func (srv *Server) loadAuthorLabelsFromPosts(ctx context.Context, posts []social.PostDoc) map[string]string {
 	out := make(map[string]string)
-	if srv.fb == nil {
-		return out
-	}
+	acc := srv.accountStore()
 	seen := make(map[string]struct{})
-	for _, d := range docs {
-		var p PostDoc
-		if err := d.DataTo(&p); err != nil || p.UID == "" || p.AuthorLabel != "" {
+	for _, p := range posts {
+		if p.UID == "" || p.AuthorLabel != "" {
 			continue
 		}
 		seen[p.UID] = struct{}{}
 	}
 	for uid := range seen {
-		snap, err := srv.fb.Firestore.Collection(profile.UsersCollection).Doc(uid).Get(ctx)
-		if err != nil {
-			continue
-		}
-		var u profile.UserProfile
-		if err := snap.DataTo(&u); err != nil {
+		u, found, err := acc.GetUserDoc(ctx, uid)
+		if err != nil || !found || u == nil || u.Email == "" {
 			continue
 		}
 		out[uid] = profile.AuthorDisplayLabel(u.Email)

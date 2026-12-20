@@ -28,6 +28,7 @@ import (
 	"github.com/bemol/bmltok-api/internal/merchandising"
 	"github.com/bemol/bmltok-api/internal/profile"
 	"cloud.google.com/go/firestore"
+	"github.com/bemol/bmltok-api/internal/social"
 )
 
 // ── Constants ─────────────────────────────────────────────────────────────────
@@ -154,9 +155,8 @@ type Server struct {
 	// media signs GCS V4 URLs for both avatars and UGC posts.
 	media *media.Store
 
-	// ugc powers the /posts endpoints (user photos/video tied to a product).
-	// nil when the UGC bucket or URL signer is unavailable, which disables /posts.
-	ugc *ugcService
+	// social powers likes, bookmarks, comments, UGC posts and public profiles.
+	social *social.Service
 
 	// vtex proxies catalog SKU/search so AppKey/AppToken stay server-side.
 	// nil when VTEX_APP_KEY / VTEX_APP_TOKEN are unset (catalog routes → 503).
@@ -166,10 +166,6 @@ type Server struct {
 	// besearch proxies /besearch/v1/* to Bemol's BeSearch APIM using Entra ID
 	// client_credentials OAuth2 + Ocp-Apim-Subscription-Key (all server-side).
 	besearch *besearch.Client
-
-	// commentStoreOverride allows in-memory comment persistence in tests.
-	// nil means use Firestore via srv.fb.
-	commentStoreOverride commentStore
 
 	// Remote recommender configuration runtime and cache
 	recRuntime recommenderRuntime
@@ -235,6 +231,13 @@ func (t *topK) sorted() []scored {
 	copy(res, t.items)
 	sort.Slice(res, func(a, b int) bool { return res[a].score > res[b].score })
 	return res
+}
+
+func (srv *Server) socialService() *social.Service {
+	if srv.social != nil {
+		return srv.social
+	}
+	return social.NewService(nil, srv.media, srv.accountStore(), srv.authService())
 }
 
 func (srv *Server) accountStore() *profile.AccountStore {
@@ -1081,7 +1084,6 @@ func main() {
 			log.Printf("WARNING: UGC posts disabled (%v)", uerr)
 		} else {
 			srv.media = mediaStore
-			srv.ugc = &ugcService{fs: fb.Firestore, media: mediaStore}
 			log.Printf("UGC posts enabled (bucket=%s, signer=%s)", bucket, signerSA)
 		}
 	}
@@ -1097,6 +1099,7 @@ func main() {
 		fsClient = srv.fb.Firestore
 	}
 	srv.accounts = profile.NewAccountStore(fsClient, srv.media)
+	srv.social = social.NewService(fsClient, srv.media, srv.accounts, srv.authService())
 	srv.profiles = profile.NewAffinityStore(fsClient, profile.DefaultMaxCachedUsers)
 	srv.profileHandler = profile.NewHandler(srv.accounts, srv.profiles, srv.indexStore, srv.media, directory, dirHMACSecret)
 	if srv.fb != nil {
@@ -1184,16 +1187,17 @@ func (srv *Server) routes() *http.ServeMux {
 	mux.HandleFunc("/me/client-id", authSvc.Middleware(profHandler.HandleSetClientID))
 	mux.HandleFunc("/me/interests", authSvc.Middleware(profHandler.HandleSetInterests))
 	mux.HandleFunc("/onboarding/categories", authSvc.Middleware(profHandler.HandleOnboardingCategories))
-	mux.HandleFunc("/me/likes", authSvc.Middleware(srv.handleMeLikes))
-	mux.HandleFunc("/me/likes/", authSvc.Middleware(srv.handleMeLikes))
-	mux.HandleFunc("/me/bookmarks", authSvc.Middleware(srv.handleMeBookmarks))
-	mux.HandleFunc("/me/bookmarks/", authSvc.Middleware(srv.handleMeBookmarks))
-	mux.HandleFunc("/products/", authSvc.Middleware(srv.handleProductComments))
+	socSvc := srv.socialService()
+	mux.HandleFunc("/me/likes", authSvc.Middleware(socSvc.HandleMeLikes))
+	mux.HandleFunc("/me/likes/", authSvc.Middleware(socSvc.HandleMeLikes))
+	mux.HandleFunc("/me/bookmarks", authSvc.Middleware(socSvc.HandleMeBookmarks))
+	mux.HandleFunc("/me/bookmarks/", authSvc.Middleware(socSvc.HandleMeBookmarks))
+	mux.HandleFunc("/products/", authSvc.Middleware(socSvc.HandleProductComments))
 
 	// UGC posts (auth-only). /posts: POST creates + GET lists own; the subpath
 	// handles POST /posts/{id}/complete.
-	mux.HandleFunc("/posts", authSvc.Middleware(srv.handlePosts))
-	mux.HandleFunc("/posts/", authSvc.Middleware(srv.handlePostsSub))
+	mux.HandleFunc("/posts", authSvc.Middleware(socSvc.HandlePosts))
+	mux.HandleFunc("/posts/", authSvc.Middleware(socSvc.HandlePostsSub))
 
 	// VTEX catalog proxy (auth-only). Keys stay on the BFF; the app uses Bearer.
 	catHandler := catalog.NewHandler(srv.vtex)
@@ -1205,7 +1209,7 @@ func (srv *Server) routes() *http.ServeMux {
 	mux.HandleFunc("/besearch/v1/", authSvc.Middleware(srv.besearch.HandleProxy))
 
 	// Public user profiles (auth-only).
-	mux.HandleFunc("/users/", authSvc.Middleware(srv.handleUsersSub))
+	mux.HandleFunc("/users/", authSvc.Middleware(socSvc.HandleUsersSub))
 
 	return mux
 }

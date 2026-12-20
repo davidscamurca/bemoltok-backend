@@ -1,7 +1,11 @@
 package main
 
-import "fmt"
-import "testing"
+import (
+	"fmt"
+	"testing"
+
+	"github.com/bemol/bmltok-api/internal/social"
+)
 
 func TestInterleaveFeedRatio(t *testing.T) {
 	products := make([]feedItem, 0, 8)
@@ -9,8 +13,8 @@ func TestInterleaveFeedRatio(t *testing.T) {
 		products = append(products, feedItem{Type: "product", ProductID: fmt.Sprintf("p%d", i)})
 	}
 	posts := []eligiblePost{
-		{doc: PostDoc{ID: "post1", UID: "u1", ProductID: "px"}, eligibility: "pool"},
-		{doc: PostDoc{ID: "post2", UID: "u2", ProductID: "py"}, eligibility: "pool"},
+		{doc: social.PostDoc{ID: "post1", UID: "u1", ProductID: "px"}, eligibility: "pool"},
+		{doc: social.PostDoc{ID: "post2", UID: "u2", ProductID: "py"}, eligibility: "pool"},
 	}
 	mixed := interleaveFeed(products, posts, 4)
 	if len(mixed) != 10 {
@@ -33,9 +37,9 @@ func TestInterleaveFeedNoConsecutiveSameAuthor(t *testing.T) {
 		products = append(products, feedItem{Type: "product", ProductID: "p"})
 	}
 	posts := []eligiblePost{
-		{doc: PostDoc{ID: "a1", UID: "same", ProductID: "p1"}},
-		{doc: PostDoc{ID: "a2", UID: "same", ProductID: "p2"}},
-		{doc: PostDoc{ID: "a3", UID: "other", ProductID: "p3"}},
+		{doc: social.PostDoc{ID: "a1", UID: "same", ProductID: "p1"}},
+		{doc: social.PostDoc{ID: "a2", UID: "same", ProductID: "p2"}},
+		{doc: social.PostDoc{ID: "a3", UID: "other", ProductID: "p3"}},
 	}
 	mixed := interleaveFeed(products, posts, 4)
 	var prevPostAuthor string

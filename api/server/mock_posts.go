@@ -10,6 +10,7 @@ import (
 
 	"cloud.google.com/go/firestore"
 	"github.com/bemol/bmltok-api/internal/catalog"
+	"github.com/bemol/bmltok-api/internal/social"
 )
 
 const (
@@ -50,9 +51,6 @@ type mockPostsResponse struct {
 }
 
 func (srv *Server) mockPostsFS() *firestore.Client {
-	if srv.ugc != nil && srv.ugc.fs != nil {
-		return srv.ugc.fs
-	}
 	if srv.fb != nil && srv.fb.Firestore != nil {
 		return srv.fb.Firestore
 	}
@@ -163,7 +161,7 @@ func (srv *Server) handleAdminMockPostsSub(w http.ResponseWriter, r *http.Reques
 }
 
 func (srv *Server) loadMockPostsSummary(ctx context.Context, fs *firestore.Client) (mockPostsResponse, error) {
-	docs, err := fs.Collection(postsCollection).Where("is_mock", "==", true).Documents(ctx).GetAll()
+	docs, err := fs.Collection(social.PostsCollection).Where("is_mock", "==", true).Documents(ctx).GetAll()
 	if err != nil {
 		return mockPostsResponse{}, err
 	}
@@ -171,7 +169,7 @@ func (srv *Server) loadMockPostsSummary(ctx context.Context, fs *firestore.Clien
 		Posts: make([]mockPostSummary, 0, len(docs)),
 	}
 	for _, d := range docs {
-		var p PostDoc
+		var p social.PostDoc
 		if err := d.DataTo(&p); err != nil {
 			continue
 		}
@@ -179,7 +177,7 @@ func (srv *Server) loadMockPostsSummary(ctx context.Context, fs *firestore.Clien
 			p.ID = d.Ref.ID
 		}
 		resp.Total++
-		if p.Status == postStatusPublished {
+		if p.Status == social.PostStatusPublished {
 			resp.Published++
 		} else {
 			resp.Hidden++
@@ -282,21 +280,21 @@ func (srv *Server) seedMockPosts(ctx context.Context, fs *firestore.Client, targ
 		caption := pickMockReviewCaption(pk.category, pk.name, i)
 		likes := mockLikeSeeds[i%len(mockLikeSeeds)]
 
-		doc := PostDoc{
+		doc := social.PostDoc{
 			ID:          postID,
 			UID:         author.UID,
 			ProductID:   pk.productID,
-			Type:        postTypePhotos,
+			Type:        social.PostTypePhotos,
 			Caption:     caption,
-			Media:       []PostMedia{{Object: pk.imageURL, ContentType: "image/jpeg"}},
-			Status:      postStatusPublished,
+			Media:       []social.PostMedia{{Object: pk.imageURL, ContentType: "image/jpeg"}},
+			Status:      social.PostStatusPublished,
 			CreatedAt:   pubAt,
 			PublishedAt: &pubAt,
 			AuthorLabel: author.Label,
 			LikeCount:   likes,
 			IsMock:      true,
 		}
-		if _, err := fs.Collection(postsCollection).Doc(postID).Set(ctx, doc); err != nil {
+		if _, err := fs.Collection(social.PostsCollection).Doc(postID).Set(ctx, doc); err != nil {
 			return i, err
 		}
 	}
@@ -334,31 +332,31 @@ func (srv *Server) selectPopularCandidateIDs(limit int) []string {
 }
 
 func toggleMockPostsVisibility(ctx context.Context, fs *firestore.Client, visible *bool) (int, string, error) {
-	docs, err := fs.Collection(postsCollection).Where("is_mock", "==", true).Documents(ctx).GetAll()
+	docs, err := fs.Collection(social.PostsCollection).Where("is_mock", "==", true).Documents(ctx).GetAll()
 	if err != nil {
 		return 0, "", err
 	}
 	if len(docs) == 0 {
-		return 0, postStatusHidden, nil
+		return 0, social.PostStatusHidden, nil
 	}
 
-	targetStatus := postStatusHidden
+	targetStatus := social.PostStatusHidden
 	if visible != nil {
 		if *visible {
-			targetStatus = postStatusPublished
+			targetStatus = social.PostStatusPublished
 		}
 	} else {
 		// Auto-flip: if any mock post is currently published, hide all; otherwise show all.
 		anyPublished := false
 		for _, d := range docs {
-			var p PostDoc
-			if err := d.DataTo(&p); err == nil && p.Status == postStatusPublished {
+			var p social.PostDoc
+			if err := d.DataTo(&p); err == nil && p.Status == social.PostStatusPublished {
 				anyPublished = true
 				break
 			}
 		}
 		if !anyPublished {
-			targetStatus = postStatusPublished
+			targetStatus = social.PostStatusPublished
 		}
 	}
 
@@ -375,7 +373,7 @@ func toggleMockPostsVisibility(ctx context.Context, fs *firestore.Client, visibl
 }
 
 func deleteAllMockPosts(ctx context.Context, fs *firestore.Client) (int, error) {
-	docs, err := fs.Collection(postsCollection).Where("is_mock", "==", true).Documents(ctx).GetAll()
+	docs, err := fs.Collection(social.PostsCollection).Where("is_mock", "==", true).Documents(ctx).GetAll()
 	if err != nil {
 		return 0, err
 	}
@@ -383,13 +381,13 @@ func deleteAllMockPosts(ctx context.Context, fs *firestore.Client) (int, error) 
 	for _, d := range docs {
 		postID := d.Ref.ID
 		// Clean up likes subcollection.
-		if likeDocs, err := d.Ref.Collection(postLikesSubcollection).Documents(ctx).GetAll(); err == nil {
+		if likeDocs, err := d.Ref.Collection(social.PostLikesSubcollection).Documents(ctx).GetAll(); err == nil {
 			for _, ld := range likeDocs {
 				_, _ = ld.Ref.Delete(ctx)
 			}
 		}
 		// Clean up post_comments tied to this mock post.
-		if commentDocs, err := fs.Collection(postCommentsCollection).Where("post_id", "==", postID).Documents(ctx).GetAll(); err == nil {
+		if commentDocs, err := fs.Collection(social.PostCommentsCollection).Where("post_id", "==", postID).Documents(ctx).GetAll(); err == nil {
 			for _, cd := range commentDocs {
 				_, _ = cd.Ref.Delete(ctx)
 			}

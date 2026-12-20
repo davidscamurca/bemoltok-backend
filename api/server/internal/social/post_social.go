@@ -1,4 +1,4 @@
-package main
+package social
 
 import (
 	"context"
@@ -15,11 +15,12 @@ import (
 
 	"github.com/bemol/bmltok-api/internal/auth"
 	"github.com/bemol/bmltok-api/internal/profile"
+	"github.com/bemol/bmltok-api/internal/httpx"
 )
 
 const (
-	postLikesSubcollection = "likes"
-	postCommentsCollection = "post_comments"
+	PostLikesSubcollection = "likes"
+	PostCommentsCollection = "post_comments"
 )
 
 type postCommentDoc struct {
@@ -40,8 +41,8 @@ type postCommentDoc struct {
 	ModeratedBy  string     `json:"moderated_by,omitempty" firestore:"moderated_by,omitempty"`
 }
 
-func (srv *Server) postPublished(ctx context.Context, postID string) (*PostDoc, error) {
-	ref := srv.ugc.fs.Collection(postsCollection).Doc(postID)
+func (s *Service) postPublished(ctx context.Context, postID string) (*PostDoc, error) {
+	ref := s.fs.Collection(PostsCollection).Doc(postID)
 	snap, err := ref.Get(ctx)
 	if err != nil {
 		if status.Code(err) == codes.NotFound {
@@ -53,7 +54,7 @@ func (srv *Server) postPublished(ctx context.Context, postID string) (*PostDoc, 
 	if err := snap.DataTo(&doc); err != nil {
 		return nil, err
 	}
-	if doc.Status != postStatusPublished {
+	if doc.Status != PostStatusPublished {
 		return nil, errPostNotFound
 	}
 	if doc.ID == "" {
@@ -64,18 +65,18 @@ func (srv *Server) postPublished(ctx context.Context, postID string) (*PostDoc, 
 
 var errPostNotFound = errors.New("post not found")
 
-func (srv *Server) handlePostLike(w http.ResponseWriter, r *http.Request, postID, uid string) {
+func (s *Service) handlePostLike(w http.ResponseWriter, r *http.Request, postID, uid string) {
 	ctx := r.Context()
-	if _, err := srv.postPublished(ctx, postID); err != nil {
+	if _, err := s.postPublished(ctx, postID); err != nil {
 		code, msg := 404, "post not found"
-		writeJSON(w, code, map[string]string{"error": msg})
+		httpx.WriteJSON(w, code, map[string]string{"error": msg})
 		return
 	}
-	postRef := srv.ugc.fs.Collection(postsCollection).Doc(postID)
-	likeRef := postRef.Collection(postLikesSubcollection).Doc(uid)
+	postRef := s.fs.Collection(PostsCollection).Doc(postID)
+	likeRef := postRef.Collection(PostLikesSubcollection).Doc(uid)
 	switch r.Method {
 	case http.MethodPut:
-		err := srv.ugc.fs.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
+		err := s.fs.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
 			snap, err := tx.Get(postRef)
 			if err != nil {
 				return err
@@ -95,12 +96,12 @@ func (srv *Server) handlePostLike(w http.ResponseWriter, r *http.Request, postID
 			return tx.Update(postRef, []firestore.Update{{Path: "like_count", Value: firestore.Increment(1)}})
 		})
 		if err != nil {
-			writeJSON(w, 500, map[string]string{"error": err.Error()})
+			httpx.WriteJSON(w, 500, map[string]string{"error": err.Error()})
 			return
 		}
-		writeJSON(w, 200, map[string]string{"status": "ok"})
+		httpx.WriteJSON(w, 200, map[string]string{"status": "ok"})
 	case http.MethodDelete:
-		err := srv.ugc.fs.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
+		err := s.fs.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
 			snap, err := tx.Get(postRef)
 			if err != nil {
 				return err
@@ -125,29 +126,29 @@ func (srv *Server) handlePostLike(w http.ResponseWriter, r *http.Request, postID
 			return tx.Update(postRef, []firestore.Update{{Path: "like_count", Value: next}})
 		})
 		if err != nil {
-			writeJSON(w, 500, map[string]string{"error": err.Error()})
+			httpx.WriteJSON(w, 500, map[string]string{"error": err.Error()})
 			return
 		}
-		writeJSON(w, 200, map[string]string{"status": "ok"})
+		httpx.WriteJSON(w, 200, map[string]string{"status": "ok"})
 	default:
-		writeJSON(w, 405, map[string]string{"error": "method not allowed"})
+		httpx.WriteJSON(w, 405, map[string]string{"error": "method not allowed"})
 	}
 }
 
-func (srv *Server) handlePostComments(w http.ResponseWriter, r *http.Request, postID, uid string) {
+func (s *Service) handlePostComments(w http.ResponseWriter, r *http.Request, postID, uid string) {
 	ctx := r.Context()
-	if _, err := srv.postPublished(ctx, postID); err != nil {
-		writeJSON(w, 404, map[string]string{"error": "post not found"})
+	if _, err := s.postPublished(ctx, postID); err != nil {
+		httpx.WriteJSON(w, 404, map[string]string{"error": "post not found"})
 		return
 	}
 	switch r.Method {
 	case http.MethodGet:
-		items, err := srv.listPostComments(ctx, postID, uid)
+		items, err := s.listPostComments(ctx, postID, uid)
 		if err != nil {
-			writeJSON(w, 500, map[string]string{"error": err.Error()})
+			httpx.WriteJSON(w, 500, map[string]string{"error": err.Error()})
 			return
 		}
-		writeJSON(w, 200, map[string]interface{}{"comments": items})
+		httpx.WriteJSON(w, 200, map[string]interface{}{"comments": items})
 	case http.MethodPost:
 		req, ok := decodeCreateCommentRequest(w, r)
 		if !ok {
@@ -155,26 +156,26 @@ func (srv *Server) handlePostComments(w http.ResponseWriter, r *http.Request, po
 		}
 		text := strings.TrimSpace(req.Text)
 		if text == "" || len(text) > 2000 {
-			writeJSON(w, 400, map[string]string{"error": "invalid text"})
+			httpx.WriteJSON(w, 400, map[string]string{"error": "invalid text"})
 			return
 		}
-		c, err := srv.createPostComment(ctx, uid, auth.EmailFromContext(r.Context()), postID, strings.TrimSpace(req.ParentID), text)
+		c, err := s.createPostComment(ctx, uid, auth.EmailFromContext(r.Context()), postID, strings.TrimSpace(req.ParentID), text)
 		if err != nil {
 			code, msg := mapCommentStoreError(err)
 			if strings.Contains(msg, "parent") {
 				code = 400
 			}
-			writeJSON(w, code, map[string]string{"error": msg})
+			httpx.WriteJSON(w, code, map[string]string{"error": msg})
 			return
 		}
-		writeJSON(w, 201, c)
+		httpx.WriteJSON(w, 201, c)
 	default:
-		writeJSON(w, 405, map[string]string{"error": "method not allowed"})
+		httpx.WriteJSON(w, 405, map[string]string{"error": "method not allowed"})
 	}
 }
 
-func (srv *Server) listPostComments(ctx context.Context, postID, viewerUID string) ([]postCommentDoc, error) {
-	iter := srv.ugc.fs.Collection(postCommentsCollection).
+func (s *Service) listPostComments(ctx context.Context, postID, viewerUID string) ([]postCommentDoc, error) {
+	iter := s.fs.Collection(PostCommentsCollection).
 		Where("post_id", "==", postID).
 		Limit(200).
 		Documents(ctx)
@@ -218,10 +219,10 @@ func sortCommentsByCreatedAtPost(out []postCommentDoc) {
 	}
 }
 
-func (srv *Server) createPostComment(ctx context.Context, uid, email, postID, parentID, text string) (*postCommentDoc, error) {
+func (s *Service) createPostComment(ctx context.Context, uid, email, postID, parentID, text string) (*postCommentDoc, error) {
 	parentID = strings.TrimSpace(parentID)
 	if parentID != "" {
-		snap, err := srv.ugc.fs.Collection(postCommentsCollection).Doc(parentID).Get(ctx)
+		snap, err := s.fs.Collection(PostCommentsCollection).Doc(parentID).Get(ctx)
 		if err != nil {
 			if status.Code(err) == codes.NotFound {
 				return nil, errParentNotFound
@@ -243,22 +244,22 @@ func (srv *Server) createPostComment(ctx context.Context, uid, email, postID, pa
 		PostID: postID, ParentID: parentID, Text: text, CreatedAt: now,
 		LikeCount: 0, Status: commentStatusPublished,
 	}
-	_, err := srv.ugc.fs.Collection(postCommentsCollection).Doc(id).Set(ctx, c)
+	_, err := s.fs.Collection(PostCommentsCollection).Doc(id).Set(ctx, c)
 	if err != nil {
 		return nil, err
 	}
 	return &c, nil
 }
 
-func (srv *Server) handlePostCommentLike(w http.ResponseWriter, r *http.Request, postID, commentID, uid string) {
+func (s *Service) handlePostCommentLike(w http.ResponseWriter, r *http.Request, postID, commentID, uid string) {
 	ctx := r.Context()
-	if _, err := srv.postPublished(ctx, postID); err != nil {
-		writeJSON(w, 404, map[string]string{"error": "post not found"})
+	if _, err := s.postPublished(ctx, postID); err != nil {
+		httpx.WriteJSON(w, 404, map[string]string{"error": "post not found"})
 		return
 	}
-	commentRef := srv.ugc.fs.Collection(postCommentsCollection).Doc(commentID)
+	commentRef := s.fs.Collection(PostCommentsCollection).Doc(commentID)
 	likeRef := commentRef.Collection(commentLikesSubcollection).Doc(uid)
-	err := srv.ugc.fs.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
+	err := s.fs.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
 		snap, err := tx.Get(commentRef)
 		if err != nil {
 			if status.Code(err) == codes.NotFound {
@@ -301,8 +302,8 @@ func (srv *Server) handlePostCommentLike(w http.ResponseWriter, r *http.Request,
 	})
 	if err != nil {
 		code, msg := mapCommentStoreError(err)
-		writeJSON(w, code, map[string]string{"error": msg})
+		httpx.WriteJSON(w, code, map[string]string{"error": msg})
 		return
 	}
-	writeJSON(w, 200, map[string]string{"status": "ok"})
+	httpx.WriteJSON(w, 200, map[string]string{"status": "ok"})
 }

@@ -1,4 +1,4 @@
-package main
+package social
 
 import (
 	"fmt"
@@ -17,6 +17,8 @@ import (
 	"github.com/bemol/bmltok-api/internal/auth"
 	"github.com/bemol/bmltok-api/internal/media"
 	"github.com/bemol/bmltok-api/internal/profile"
+	"github.com/bemol/bmltok-api/internal/httpx"
+	"context"
 )
 
 // ── UGC (user-generated posts) ────────────────────────────────────────────────
@@ -40,7 +42,7 @@ import (
 // step promotes to approved before the post is eligible for any feed.
 
 const (
-	postsCollection = "posts"
+	PostsCollection = "posts"
 
 	minPhotos = 3
 	maxPhotos = 5
@@ -58,12 +60,12 @@ const (
 	uploadURLTTL = media.UploadURLTTL
 	viewURLTTL   = media.ViewURLTTL
 
-	postStatusAwaiting  = "awaiting_upload"
-	postStatusPublished = "published"
-	postStatusHidden    = "hidden"
+	PostStatusAwaiting  = "awaiting_upload"
+	PostStatusPublished = "published"
+	PostStatusHidden    = "hidden"
 
-	postTypePhotos = "photos"
-	postTypeVideo  = "video"
+	PostTypePhotos = "photos"
+	PostTypeVideo  = "video"
 )
 
 // allowedPhotoTypes / allowedVideoTypes map an accepted MIME type to the file
@@ -82,18 +84,83 @@ var (
 
 // ugcService holds everything the /posts endpoints need. It is nil when the
 // UGC bucket or the URL signer could not be initialized, which disables /posts.
-type ugcService struct {
-	fs    *firestore.Client
-	media *media.Store
+// Service provides product social interactions, UGC posts and public profiles.
+type Service struct {
+	fs                   *firestore.Client
+	media                *media.Store
+	accounts             *profile.AccountStore
+	authSvc              *auth.Service
+	commentStoreOverride CommentStore
 }
 
-// resolvePostMediaURL returns direct HTTPS URLs for mock posts, and signs
+// NewService constructs a social Service. fs and mediaStore may be nil in degraded mode.
+func NewService(fs *firestore.Client, mediaStore *media.Store, accounts *profile.AccountStore, authSvc *auth.Service) *Service {
+	if authSvc == nil {
+		authSvc = auth.NewService(nil, nil, nil, auth.Config{})
+	}
+	return &Service{
+		fs:       fs,
+		media:    mediaStore,
+		accounts: accounts,
+		authSvc:  authSvc,
+	}
+}
+
+// SetCommentStoreOverride sets an in-memory CommentStore (used by tests).
+func (s *Service) SetCommentStoreOverride(store CommentStore) {
+	s.commentStoreOverride = store
+}
+
+// UGCEnabled reports whether Firestore and GCS media signing are both configured.
+func (s *Service) UGCEnabled() bool {
+	return s != nil && s.fs != nil && s.media != nil
+}
+
+// ListPublishedPosts returns up to limit published posts for feed eligibility checks.
+func (s *Service) ListPublishedPosts(ctx context.Context, limit int) ([]PostDoc, error) {
+	if !s.UGCEnabled() {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 200
+	}
+	iter := s.fs.Collection(PostsCollection).
+		Where("status", "==", PostStatusPublished).
+		Limit(limit).
+		Documents(ctx)
+	docs, err := iter.GetAll()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]PostDoc, 0, len(docs))
+	for _, d := range docs {
+		var p PostDoc
+		if err := d.DataTo(&p); err != nil {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out, nil
+}
+
+// SignedMediaURLs resolves all media URLs for p (direct HTTPS for mocks, GCS signed GET otherwise).
+func (s *Service) SignedMediaURLs(p PostDoc) []string {
+	urls := make([]string, 0, len(p.Media))
+	for _, m := range p.Media {
+		if u, err := s.ResolvePostMediaURL(p, m.Object); err == nil {
+			urls = append(urls, u)
+		}
+	}
+	return urls
+}
+
+// ResolvePostMediaURL returns direct HTTPS URLs for mock posts, and signs
 // GCS object paths for real collaborator uploads.
-func (srv *Server) resolvePostMediaURL(p PostDoc, object string) (string, error) {
+func (s *Service) ResolvePostMediaURL(p PostDoc, object string) (string, error) {
 	if p.IsMock && (strings.HasPrefix(object, "https://") || strings.HasPrefix(object, "http://")) {
 		return object, nil
 	}
-	return srv.ugc.media.SignedGetURL(object)
+	return s.media.SignedGetURL(object)
 }
 
 // ── Firestore model ───────────────────────────────────────────────────────────
@@ -164,75 +231,75 @@ type postView struct {
 // ── Routing ───────────────────────────────────────────────────────────────────
 
 // handlePosts serves POST /posts (create/init) and GET /posts (list own posts).
-func (srv *Server) handlePosts(w http.ResponseWriter, r *http.Request) {
-	if srv.ugc == nil {
-		writeJSON(w, 503, map[string]string{"error": "posts not configured"})
+func (s *Service) HandlePosts(w http.ResponseWriter, r *http.Request) {
+	if !s.UGCEnabled() {
+		httpx.WriteJSON(w, 503, map[string]string{"error": "posts not configured"})
 		return
 	}
 	uid, ok := auth.UIDFromContext(r.Context())
 	if !ok {
-		writeJSON(w, 401, map[string]string{"error": "authentication required"})
+		httpx.WriteJSON(w, 401, map[string]string{"error": "authentication required"})
 		return
 	}
 	switch r.Method {
 	case http.MethodPost:
-		srv.createPost(w, r, uid)
+		s.createPost(w, r, uid)
 	case http.MethodGet:
-		srv.listPosts(w, r, uid)
+		s.listPosts(w, r, uid)
 	default:
-		writeJSON(w, 405, map[string]string{"error": "method not allowed"})
+		httpx.WriteJSON(w, 405, map[string]string{"error": "method not allowed"})
 	}
 }
 
-// handlePostsSub serves:
+// HandlePostsSub serves:
 //   GET  /posts/{id}
 //   POST /posts/{id}/complete
 //   PUT|DELETE /posts/{id}/like
 //   GET|POST /posts/{id}/comments
 //   PUT|DELETE /posts/{id}/comments/{commentId}/like
-func (srv *Server) handlePostsSub(w http.ResponseWriter, r *http.Request) {
-	if srv.ugc == nil {
-		writeJSON(w, 503, map[string]string{"error": "posts not configured"})
+func (s *Service) HandlePostsSub(w http.ResponseWriter, r *http.Request) {
+	if !s.UGCEnabled() {
+		httpx.WriteJSON(w, 503, map[string]string{"error": "posts not configured"})
 		return
 	}
 	uid, ok := auth.UIDFromContext(r.Context())
 	if !ok {
-		writeJSON(w, 401, map[string]string{"error": "authentication required"})
+		httpx.WriteJSON(w, 401, map[string]string{"error": "authentication required"})
 		return
 	}
 	rest := strings.Trim(strings.TrimPrefix(r.URL.Path, "/posts/"), "/")
 	parts := strings.Split(rest, "/")
 	if len(parts) == 0 || parts[0] == "" {
-		writeJSON(w, 404, map[string]string{"error": "not found"})
+		httpx.WriteJSON(w, 404, map[string]string{"error": "not found"})
 		return
 	}
 	postID := parts[0]
 
 	if len(parts) >= 4 && parts[1] == "comments" && parts[3] == "like" {
-		srv.handlePostCommentLike(w, r, postID, parts[2], uid)
+		s.handlePostCommentLike(w, r, postID, parts[2], uid)
 		return
 	}
 	if len(parts) >= 2 && parts[1] == "comments" {
-		srv.handlePostComments(w, r, postID, uid)
+		s.handlePostComments(w, r, postID, uid)
 		return
 	}
 	if len(parts) == 2 && parts[1] == "like" {
-		srv.handlePostLike(w, r, postID, uid)
+		s.handlePostLike(w, r, postID, uid)
 		return
 	}
 	if len(parts) == 2 && parts[1] == "complete" {
 		if r.Method != http.MethodPost {
-			writeJSON(w, 405, map[string]string{"error": "method not allowed"})
+			httpx.WriteJSON(w, 405, map[string]string{"error": "method not allowed"})
 			return
 		}
-		srv.completePost(w, r, uid, postID)
+		s.completePost(w, r, uid, postID)
 		return
 	}
 	if len(parts) == 1 && r.Method == http.MethodGet {
-		srv.getPost(w, r, uid, postID)
+		s.getPost(w, r, uid, postID)
 		return
 	}
-	writeJSON(w, 404, map[string]string{"error": "not found"})
+	httpx.WriteJSON(w, 404, map[string]string{"error": "not found"})
 }
 
 // ── Handlers ──────────────────────────────────────────────────────────────────
@@ -240,20 +307,20 @@ func (srv *Server) handlePostsSub(w http.ResponseWriter, r *http.Request) {
 // createPost validates the request, persists an awaiting_upload post and returns
 // one signed PUT URL per file. The client must PUT each file with the exact
 // Content-Type echoed back (it is part of the V4 signature).
-func (srv *Server) createPost(w http.ResponseWriter, r *http.Request, uid string) {
+func (s *Service) createPost(w http.ResponseWriter, r *http.Request, uid string) {
 	var req createPostRequest
-	if !decodeJSONBody(w, r, &req) {
+	if !httpx.DecodeJSONBody(w, r, &req) {
 		return
 	}
 	productID := strings.TrimSpace(req.ProductID)
 	if productID == "" {
-		writeJSON(w, 400, map[string]string{"error": "product_id is required"})
+		httpx.WriteJSON(w, 400, map[string]string{"error": "product_id is required"})
 		return
 	}
 
 	caption := strings.TrimSpace(req.Caption)
 	if utf8.RuneCountInString(caption) > maxCaptionRunes {
-		writeJSON(w, 400, map[string]string{
+		httpx.WriteJSON(w, 400, map[string]string{
 			"error": fmt.Sprintf("caption must be at most %d characters", maxCaptionRunes),
 		})
 		return
@@ -262,20 +329,20 @@ func (srv *Server) createPost(w http.ResponseWriter, r *http.Request, uid string
 	var typeMap map[string]string
 	var maxBytes int64
 	switch req.Type {
-	case postTypePhotos:
+	case PostTypePhotos:
 		if n := len(req.Items); n < minPhotos || n > maxPhotos {
-			writeJSON(w, 400, map[string]string{"error": fmt.Sprintf("photos require between %d and %d items", minPhotos, maxPhotos)})
+			httpx.WriteJSON(w, 400, map[string]string{"error": fmt.Sprintf("photos require between %d and %d items", minPhotos, maxPhotos)})
 			return
 		}
 		typeMap, maxBytes = allowedPhotoTypes, maxPhotoBytes
-	case postTypeVideo:
+	case PostTypeVideo:
 		if len(req.Items) != 1 {
-			writeJSON(w, 400, map[string]string{"error": "video requires exactly 1 item"})
+			httpx.WriteJSON(w, 400, map[string]string{"error": "video requires exactly 1 item"})
 			return
 		}
 		typeMap, maxBytes = allowedVideoTypes, maxVideoBytes
 	default:
-		writeJSON(w, 400, map[string]string{"error": "type must be 'photos' or 'video'"})
+		httpx.WriteJSON(w, 400, map[string]string{"error": "type must be 'photos' or 'video'"})
 		return
 	}
 
@@ -288,14 +355,14 @@ func (srv *Server) createPost(w http.ResponseWriter, r *http.Request, uid string
 		ct := strings.ToLower(strings.TrimSpace(item.ContentType))
 		ext, ok := typeMap[ct]
 		if !ok {
-			writeJSON(w, 415, map[string]string{"error": "unsupported content_type: " + item.ContentType})
+			httpx.WriteJSON(w, 415, map[string]string{"error": "unsupported content_type: " + item.ContentType})
 			return
 		}
 		object := fmt.Sprintf("posts/%s/%s/%d.%s", uid, postID, i, ext)
-		url, err := srv.ugc.media.SignedPutURL(object, ct)
+		url, err := s.media.SignedPutURL(object, ct)
 		if err != nil {
 			log.Printf("posts: sign put url failed: %v", err)
-			writeJSON(w, 500, map[string]string{"error": "could not create upload url"})
+			httpx.WriteJSON(w, 500, map[string]string{"error": "could not create upload url"})
 			return
 		}
 		media = append(media, PostMedia{Object: object, ContentType: ct})
@@ -316,106 +383,106 @@ func (srv *Server) createPost(w http.ResponseWriter, r *http.Request, uid string
 		Type:      req.Type,
 		Caption:   caption,
 		Media:     media,
-		Status:    postStatusAwaiting,
+		Status:    PostStatusAwaiting,
 		CreatedAt: now,
 	}
-	if _, err := srv.ugc.fs.Collection(postsCollection).Doc(postID).Set(r.Context(), doc); err != nil {
+	if _, err := s.fs.Collection(PostsCollection).Doc(postID).Set(r.Context(), doc); err != nil {
 		log.Printf("posts: create doc failed: %v", err)
-		writeJSON(w, 500, map[string]string{"error": "could not create post"})
+		httpx.WriteJSON(w, 500, map[string]string{"error": "could not create post"})
 		return
 	}
 
 	resp := createPostResponse{
 		PostID:        postID,
-		Status:        postStatusAwaiting,
+		Status:        PostStatusAwaiting,
 		UploadExpires: now.Add(uploadURLTTL).Format(time.RFC3339),
 		Uploads:       uploads,
 	}
-	if req.Type == postTypeVideo {
+	if req.Type == PostTypeVideo {
 		resp.MaxVideoSecond = maxVideoSeconds
 	}
-	writeJSON(w, 201, resp)
+	httpx.WriteJSON(w, 201, resp)
 }
 
 // completePost verifies every planned object was uploaded, enforces the size cap
 // and content-type, then publishes the post. Idempotent: a second call on an
 // already-published post returns it unchanged.
-func (srv *Server) completePost(w http.ResponseWriter, r *http.Request, uid, postID string) {
+func (s *Service) completePost(w http.ResponseWriter, r *http.Request, uid, postID string) {
 	ctx := r.Context()
-	ref := srv.ugc.fs.Collection(postsCollection).Doc(postID)
+	ref := s.fs.Collection(PostsCollection).Doc(postID)
 	snap, err := ref.Get(ctx)
 	if err != nil {
 		if status.Code(err) == codes.NotFound {
-			writeJSON(w, 404, map[string]string{"error": "post not found"})
+			httpx.WriteJSON(w, 404, map[string]string{"error": "post not found"})
 			return
 		}
 		log.Printf("posts: read failed: %v", err)
-		writeJSON(w, 500, map[string]string{"error": "could not read post"})
+		httpx.WriteJSON(w, 500, map[string]string{"error": "could not read post"})
 		return
 	}
 	var doc PostDoc
 	if err := snap.DataTo(&doc); err != nil {
-		writeJSON(w, 500, map[string]string{"error": "could not read post"})
+		httpx.WriteJSON(w, 500, map[string]string{"error": "could not read post"})
 		return
 	}
 	if doc.UID != uid {
 		// Don't reveal existence of someone else's post.
-		writeJSON(w, 404, map[string]string{"error": "post not found"})
+		httpx.WriteJSON(w, 404, map[string]string{"error": "post not found"})
 		return
 	}
-	if doc.Status == postStatusPublished {
-		writeJSON(w, 200, doc)
+	if doc.Status == PostStatusPublished {
+		httpx.WriteJSON(w, 200, doc)
 		return
 	}
 
 	sizeCap := int64(maxPhotoBytes)
-	if doc.Type == postTypeVideo {
+	if doc.Type == PostTypeVideo {
 		sizeCap = maxVideoBytes
 	}
 	for i := range doc.Media {
-		attrs, err := srv.ugc.media.ObjectAttrs(ctx, doc.Media[i].Object)
+		attrs, err := s.media.ObjectAttrs(ctx, doc.Media[i].Object)
 		if err != nil {
 			if err == media.ErrObjectNotExist {
-				writeJSON(w, 400, map[string]string{"error": "upload incomplete: missing " + doc.Media[i].Object})
+				httpx.WriteJSON(w, 400, map[string]string{"error": "upload incomplete: missing " + doc.Media[i].Object})
 				return
 			}
 			log.Printf("posts: attrs failed: %v", err)
-			writeJSON(w, 500, map[string]string{"error": "could not verify upload"})
+			httpx.WriteJSON(w, 500, map[string]string{"error": "could not verify upload"})
 			return
 		}
 		if attrs.Size > sizeCap {
 			// Reject and clean up the oversized object to avoid orphan storage.
-			_ = srv.ugc.media.DeleteObject(ctx, doc.Media[i].Object)
-			writeJSON(w, 413, map[string]string{"error": fmt.Sprintf("%s exceeds the %d byte limit", doc.Media[i].Object, sizeCap)})
+			_ = s.media.DeleteObject(ctx, doc.Media[i].Object)
+			httpx.WriteJSON(w, 413, map[string]string{"error": fmt.Sprintf("%s exceeds the %d byte limit", doc.Media[i].Object, sizeCap)})
 			return
 		}
 		doc.Media[i].Size = attrs.Size
 	}
 
 	now := time.Now().UTC()
-	doc.Status = postStatusPublished
+	doc.Status = PostStatusPublished
 	doc.PublishedAt = &now
 	if doc.AuthorLabel == "" {
 		doc.AuthorLabel = profile.AuthorDisplayLabel(auth.EmailFromContext(ctx))
 	}
 	if _, err := ref.Set(ctx, doc); err != nil {
 		log.Printf("posts: publish failed: %v", err)
-		writeJSON(w, 500, map[string]string{"error": "could not publish post"})
+		httpx.WriteJSON(w, 500, map[string]string{"error": "could not publish post"})
 		return
 	}
-	writeJSON(w, 200, doc)
+	httpx.WriteJSON(w, 200, doc)
 }
 
 // listPosts returns the caller's own posts (newest first) with short-lived
 // signed GET URLs for display. Filtering/sorting is done in memory to avoid a
 // composite Firestore index at pilot scale.
-func (srv *Server) listPosts(w http.ResponseWriter, r *http.Request, uid string) {
+func (s *Service) listPosts(w http.ResponseWriter, r *http.Request, uid string) {
 	ctx := r.Context()
-	iter := srv.ugc.fs.Collection(postsCollection).Where("uid", "==", uid).Documents(ctx)
+	iter := s.fs.Collection(PostsCollection).Where("uid", "==", uid).Documents(ctx)
 	docs, err := iter.GetAll()
 	if err != nil {
 		log.Printf("posts: list failed: %v", err)
-		writeJSON(w, 500, map[string]string{"error": "could not list posts"})
+		httpx.WriteJSON(w, 500, map[string]string{"error": "could not list posts"})
 		return
 	}
 
@@ -425,7 +492,7 @@ func (srv *Server) listPosts(w http.ResponseWriter, r *http.Request, uid string)
 		if err := d.DataTo(&p); err != nil {
 			continue
 		}
-		if p.Status != postStatusPublished {
+		if p.Status != PostStatusPublished {
 			continue
 		}
 		posts = append(posts, p)
@@ -436,49 +503,49 @@ func (srv *Server) listPosts(w http.ResponseWriter, r *http.Request, uid string)
 	for _, p := range posts {
 		urls := make([]string, 0, len(p.Media))
 		for _, m := range p.Media {
-			if url, err := srv.resolvePostMediaURL(p, m.Object); err == nil {
+			if url, err := s.ResolvePostMediaURL(p, m.Object); err == nil {
 				urls = append(urls, url)
 			}
 		}
 		views = append(views, postView{PostDoc: p, MediaURLs: urls})
 	}
-	writeJSON(w, 200, map[string]interface{}{"posts": views})
+	httpx.WriteJSON(w, 200, map[string]interface{}{"posts": views})
 }
 
-func (srv *Server) getPost(w http.ResponseWriter, r *http.Request, uid, postID string) {
+func (s *Service) getPost(w http.ResponseWriter, r *http.Request, uid, postID string) {
 	ctx := r.Context()
-	ref := srv.ugc.fs.Collection(postsCollection).Doc(postID)
+	ref := s.fs.Collection(PostsCollection).Doc(postID)
 	snap, err := ref.Get(ctx)
 	if err != nil {
 		if status.Code(err) == codes.NotFound {
-			writeJSON(w, 404, map[string]string{"error": "post not found"})
+			httpx.WriteJSON(w, 404, map[string]string{"error": "post not found"})
 			return
 		}
-		writeJSON(w, 500, map[string]string{"error": "could not read post"})
+		httpx.WriteJSON(w, 500, map[string]string{"error": "could not read post"})
 		return
 	}
 	var doc PostDoc
 	if err := snap.DataTo(&doc); err != nil {
-		writeJSON(w, 500, map[string]string{"error": "could not read post"})
+		httpx.WriteJSON(w, 500, map[string]string{"error": "could not read post"})
 		return
 	}
-	if doc.Status != postStatusPublished {
-		writeJSON(w, 404, map[string]string{"error": "post not found"})
+	if doc.Status != PostStatusPublished {
+		httpx.WriteJSON(w, 404, map[string]string{"error": "post not found"})
 		return
 	}
 	urls := make([]string, 0, len(doc.Media))
 	for _, m := range doc.Media {
-		if url, err := srv.resolvePostMediaURL(doc, m.Object); err == nil {
+		if url, err := s.ResolvePostMediaURL(doc, m.Object); err == nil {
 			urls = append(urls, url)
 		}
 	}
 	likedByMe := false
 	if uid != "" {
-		_, err := ref.Collection(postLikesSubcollection).Doc(uid).Get(ctx)
+		_, err := ref.Collection(PostLikesSubcollection).Doc(uid).Get(ctx)
 		likedByMe = err == nil
 	}
 	view := postView{PostDoc: doc, MediaURLs: urls}
-	writeJSON(w, 200, map[string]interface{}{
+	httpx.WriteJSON(w, 200, map[string]interface{}{
 		"post":        view,
 		"liked_by_me": likedByMe,
 	})

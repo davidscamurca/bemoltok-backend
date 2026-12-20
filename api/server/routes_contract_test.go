@@ -370,24 +370,6 @@ func TestRoutesContractDecodeJSONBodyAndHealthStatsAge(t *testing.T) {
 		t.Fatalf("avatar-upload-url: got %d body=%s", rec.Code, rec.Body.String())
 	}
 
-	// Ensure handleMeLikes/Bookmarks reject invalid methods cleanly (405) when commentStoreOverride != nil.
-	srv.commentStoreOverride = newMemCommentStore()
-	req = httptest.NewRequest(http.MethodPost, "/me/likes", nil)
-	req.Header.Set("X-User-Id", "u1")
-	rec = httptest.NewRecorder()
-	srv.handleMeLikes(rec, req)
-	if rec.Code != http.StatusMethodNotAllowed {
-		t.Fatalf("POST /me/likes: got %d, want 405", rec.Code)
-	}
-
-	req = httptest.NewRequest(http.MethodPost, "/me/bookmarks", nil)
-	req.Header.Set("X-User-Id", "u1")
-	rec = httptest.NewRecorder()
-	srv.handleMeBookmarks(rec, req)
-	if rec.Code != http.StatusMethodNotAllowed {
-		t.Fatalf("POST /me/bookmarks: got %d, want 405", rec.Code)
-	}
-
 	// Ensure float32 math helper unused warnings are avoided.
 	if math.IsNaN(userBucket("u1", "exp1")) {
 		t.Fatal("userBucket returned NaN")

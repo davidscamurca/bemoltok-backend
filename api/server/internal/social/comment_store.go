@@ -1,4 +1,4 @@
-package main
+package social
 
 import (
 	"context"
@@ -21,21 +21,21 @@ var (
 	errParentWrongProduct = errors.New("parent comment belongs to another product")
 )
 
-type commentStore interface {
+type CommentStore interface {
 	listComments(ctx context.Context, productID, viewerUID string) ([]commentDoc, error)
 	createComment(ctx context.Context, uid, email, productID, parentID, text string) (*commentDoc, error)
 	setCommentLike(ctx context.Context, productID, commentID, uid string, on bool) error
 }
 
-type firestoreCommentStore struct {
-	fb *FirebaseClients
+type FirestoreCommentStore struct {
+	fs *firestore.Client
 }
 
-func (srv *Server) commentStore() commentStore {
-	if srv.commentStoreOverride != nil {
-		return srv.commentStoreOverride
+func (s *Service) commentStore() CommentStore {
+	if s.commentStoreOverride != nil {
+		return s.commentStoreOverride
 	}
-	return firestoreCommentStore{fb: srv.fb}
+	return FirestoreCommentStore{fs: s.fs}
 }
 
 func commentVisibleStatus(status string) bool {
@@ -43,8 +43,8 @@ func commentVisibleStatus(status string) bool {
 	return s == "" || s == commentStatusPublished
 }
 
-func (s firestoreCommentStore) listComments(ctx context.Context, productID, viewerUID string) ([]commentDoc, error) {
-	iter := s.fb.Firestore.Collection(commentsCollection).
+func (s FirestoreCommentStore) listComments(ctx context.Context, productID, viewerUID string) ([]commentDoc, error) {
+	iter := s.fs.Collection(commentsCollection).
 		Where("product_id", "==", productID).
 		Limit(200).
 		Documents(ctx)
@@ -76,7 +76,7 @@ func (s firestoreCommentStore) listComments(ctx context.Context, productID, view
 	return out, nil
 }
 
-func (s firestoreCommentStore) commentLikedByViewer(ctx context.Context, ref *firestore.DocumentRef, viewerUID string) bool {
+func (s FirestoreCommentStore) commentLikedByViewer(ctx context.Context, ref *firestore.DocumentRef, viewerUID string) bool {
 	if viewerUID == "" {
 		return false
 	}
@@ -94,8 +94,8 @@ func sortCommentsByCreatedAt(out []commentDoc) {
 	}
 }
 
-func (s firestoreCommentStore) getComment(ctx context.Context, commentID string) (*commentDoc, error) {
-	snap, err := s.fb.Firestore.Collection(commentsCollection).Doc(commentID).Get(ctx)
+func (s FirestoreCommentStore) getComment(ctx context.Context, commentID string) (*commentDoc, error) {
+	snap, err := s.fs.Collection(commentsCollection).Doc(commentID).Get(ctx)
 	if err != nil {
 		if status.Code(err) == codes.NotFound {
 			return nil, errCommentNotFound
@@ -112,7 +112,7 @@ func (s firestoreCommentStore) getComment(ctx context.Context, commentID string)
 	return &c, nil
 }
 
-func (s firestoreCommentStore) createComment(ctx context.Context, uid, email, productID, parentID, text string) (*commentDoc, error) {
+func (s FirestoreCommentStore) createComment(ctx context.Context, uid, email, productID, parentID, text string) (*commentDoc, error) {
 	parentID = strings.TrimSpace(parentID)
 	if parentID != "" {
 		parent, err := s.getComment(ctx, parentID)
@@ -141,18 +141,18 @@ func (s firestoreCommentStore) createComment(ctx context.Context, uid, email, pr
 		LikeCount:    0,
 		Status:       commentStatusPublished,
 	}
-	_, err := s.fb.Firestore.Collection(commentsCollection).Doc(id).Set(ctx, c)
+	_, err := s.fs.Collection(commentsCollection).Doc(id).Set(ctx, c)
 	if err != nil {
 		return nil, err
 	}
 	return &c, nil
 }
 
-func (s firestoreCommentStore) setCommentLike(ctx context.Context, productID, commentID, uid string, on bool) error {
-	commentRef := s.fb.Firestore.Collection(commentsCollection).Doc(commentID)
+func (s FirestoreCommentStore) setCommentLike(ctx context.Context, productID, commentID, uid string, on bool) error {
+	commentRef := s.fs.Collection(commentsCollection).Doc(commentID)
 	likeRef := commentRef.Collection(commentLikesSubcollection).Doc(uid)
 
-	return s.fb.Firestore.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
+	return s.fs.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
 		snap, err := tx.Get(commentRef)
 		if err != nil {
 			if status.Code(err) == codes.NotFound {

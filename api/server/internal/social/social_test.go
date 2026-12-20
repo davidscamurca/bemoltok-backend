@@ -1,4 +1,4 @@
-package main
+package social
 
 import (
 	"bytes"
@@ -121,9 +121,9 @@ func (m *memCommentStore) setCommentLike(_ context.Context, productID, commentID
 	return nil
 }
 
-func testCommentServer(store commentStore) *Server {
-	return &Server{
-		auth:                 auth.NewService(nil, nil, nil, auth.Config{AuthRequired: true}),
+func testCommentServer(store CommentStore) *Service {
+	return &Service{
+		authSvc:              auth.NewService(nil, nil, nil, auth.Config{AuthRequired: true}),
 		commentStoreOverride: store,
 	}
 }
@@ -141,7 +141,7 @@ func TestCreateCommentRootAndAuthorIdentity(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/products/p1/comments", bytes.NewBufferString(body))
 	req = withAuth(req, "uid-a", "ana.silva@bemol.com.br")
 	w := httptest.NewRecorder()
-	srv.handleProductComments(w, req)
+	srv.HandleProductComments(w, req)
 
 	if w.Code != http.StatusCreated {
 		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
@@ -171,7 +171,7 @@ func TestCreateCommentReply(t *testing.T) {
 	rootReq := httptest.NewRequest(http.MethodPost, "/products/p1/comments", bytes.NewBufferString(`{"text":"root"}`))
 	rootReq = withAuth(rootReq, "uid-a", "a@bemol.com.br")
 	rootW := httptest.NewRecorder()
-	srv.handleProductComments(rootW, rootReq)
+	srv.HandleProductComments(rootW, rootReq)
 	var root commentDoc
 	_ = json.Unmarshal(rootW.Body.Bytes(), &root)
 
@@ -179,7 +179,7 @@ func TestCreateCommentReply(t *testing.T) {
 	replyReq := httptest.NewRequest(http.MethodPost, "/products/p1/comments", bytes.NewBufferString(replyBody))
 	replyReq = withAuth(replyReq, "uid-b", "b@bemol.com.br")
 	replyW := httptest.NewRecorder()
-	srv.handleProductComments(replyW, replyReq)
+	srv.HandleProductComments(replyW, replyReq)
 	if replyW.Code != http.StatusCreated {
 		t.Fatalf("reply status=%d body=%s", replyW.Code, replyW.Body.String())
 	}
@@ -197,7 +197,7 @@ func TestCreateCommentInvalidParent(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/products/p1/comments", bytes.NewBufferString(`{"text":"x","parent_id":"missing"}`))
 	req = withAuth(req, "uid-a", "a@bemol.com.br")
 	w := httptest.NewRecorder()
-	srv.handleProductComments(w, req)
+	srv.HandleProductComments(w, req)
 	if w.Code != http.StatusNotFound {
 		t.Fatalf("status=%d", w.Code)
 	}
@@ -210,14 +210,14 @@ func TestCreateCommentParentWrongProduct(t *testing.T) {
 	rootReq := httptest.NewRequest(http.MethodPost, "/products/p1/comments", bytes.NewBufferString(`{"text":"root"}`))
 	rootReq = withAuth(rootReq, "uid-a", "a@bemol.com.br")
 	rootW := httptest.NewRecorder()
-	srv.handleProductComments(rootW, rootReq)
+	srv.HandleProductComments(rootW, rootReq)
 	var root commentDoc
 	_ = json.Unmarshal(rootW.Body.Bytes(), &root)
 
 	req := httptest.NewRequest(http.MethodPost, "/products/p2/comments", bytes.NewBufferString(`{"text":"bad","parent_id":"`+root.ID+`"}`))
 	req = withAuth(req, "uid-a", "a@bemol.com.br")
 	w := httptest.NewRecorder()
-	srv.handleProductComments(w, req)
+	srv.HandleProductComments(w, req)
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
 	}
@@ -230,7 +230,7 @@ func TestCommentLikeUnlikeAndIdempotency(t *testing.T) {
 	createReq := httptest.NewRequest(http.MethodPost, "/products/p1/comments", bytes.NewBufferString(`{"text":"x"}`))
 	createReq = withAuth(createReq, "uid-a", "a@bemol.com.br")
 	createW := httptest.NewRecorder()
-	srv.handleProductComments(createW, createReq)
+	srv.HandleProductComments(createW, createReq)
 	var c commentDoc
 	_ = json.Unmarshal(createW.Body.Bytes(), &c)
 
@@ -239,7 +239,7 @@ func TestCommentLikeUnlikeAndIdempotency(t *testing.T) {
 		req := httptest.NewRequest(http.MethodPut, likeURL, nil)
 		req = withAuth(req, "uid-b", "b@bemol.com.br")
 		w := httptest.NewRecorder()
-		srv.handleProductComments(w, req)
+		srv.HandleProductComments(w, req)
 		if w.Code != http.StatusOK {
 			t.Fatalf("like attempt %d status=%d", i, w.Code)
 		}
@@ -248,7 +248,7 @@ func TestCommentLikeUnlikeAndIdempotency(t *testing.T) {
 	listReq := httptest.NewRequest(http.MethodGet, "/products/p1/comments", nil)
 	listReq = withAuth(listReq, "uid-b", "b@bemol.com.br")
 	listW := httptest.NewRecorder()
-	srv.handleProductComments(listW, listReq)
+	srv.HandleProductComments(listW, listReq)
 	var payload struct {
 		Comments []commentDoc `json:"comments"`
 	}
@@ -267,7 +267,7 @@ func TestCommentLikeUnlikeAndIdempotency(t *testing.T) {
 		req := httptest.NewRequest(http.MethodDelete, likeURL, nil)
 		req = withAuth(req, "uid-b", "b@bemol.com.br")
 		w := httptest.NewRecorder()
-		srv.handleProductComments(w, req)
+		srv.HandleProductComments(w, req)
 		if w.Code != http.StatusOK {
 			t.Fatalf("unlike attempt %d status=%d", i, w.Code)
 		}
@@ -276,7 +276,7 @@ func TestCommentLikeUnlikeAndIdempotency(t *testing.T) {
 	listReq2 := httptest.NewRequest(http.MethodGet, "/products/p1/comments", nil)
 	listReq2 = withAuth(listReq2, "uid-b", "b@bemol.com.br")
 	listW2 := httptest.NewRecorder()
-	srv.handleProductComments(listW2, listReq2)
+	srv.HandleProductComments(listW2, listReq2)
 	_ = json.Unmarshal(listW2.Body.Bytes(), &payload)
 	if payload.Comments[0].LikeCount != 0 {
 		t.Fatalf("like_count after unlike=%d", payload.Comments[0].LikeCount)
@@ -293,7 +293,7 @@ func TestCommentLikeCountNeverNegative(t *testing.T) {
 	createReq := httptest.NewRequest(http.MethodPost, "/products/p1/comments", bytes.NewBufferString(`{"text":"x"}`))
 	createReq = withAuth(createReq, "uid-a", "a@bemol.com.br")
 	createW := httptest.NewRecorder()
-	srv.handleProductComments(createW, createReq)
+	srv.HandleProductComments(createW, createReq)
 	var c commentDoc
 	_ = json.Unmarshal(createW.Body.Bytes(), &c)
 
@@ -301,7 +301,7 @@ func TestCommentLikeCountNeverNegative(t *testing.T) {
 	req := httptest.NewRequest(http.MethodDelete, unlikeURL, nil)
 	req = withAuth(req, "uid-b", "b@bemol.com.br")
 	w := httptest.NewRecorder()
-	srv.handleProductComments(w, req)
+	srv.HandleProductComments(w, req)
 	if w.Code != http.StatusOK {
 		t.Fatalf("status=%d", w.Code)
 	}
@@ -322,7 +322,7 @@ func TestCreateCommentRejectsModerationFields(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/products/p1/comments", bytes.NewBufferString(body))
 	req = withAuth(req, "uid-a", "a@bemol.com.br")
 	w := httptest.NewRecorder()
-	srv.handleProductComments(w, req)
+	srv.HandleProductComments(w, req)
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
 	}
@@ -334,5 +334,76 @@ func TestAuthorDisplayLabel(t *testing.T) {
 	}
 	if got := profile.AuthorDisplayLabel(""); got != "Utilizador" {
 		t.Fatalf("got %q", got)
+	}
+}
+
+func TestResolvePostMediaURLMockOnly(t *testing.T) {
+	svc := NewService(nil, nil, nil, nil)
+	mockURL := "https://bemol.vteximg.com.br/arquivos/ids/12345/prod.jpg"
+
+	got, err := svc.ResolvePostMediaURL(PostDoc{IsMock: true}, mockURL)
+	if err != nil {
+		t.Fatalf("expected mock HTTPS url to resolve without GCS, got err: %v", err)
+	}
+	if got != mockURL {
+		t.Fatalf("got %q, want %q", got, mockURL)
+	}
+}
+
+func TestCreatePostSynchronousValidations(t *testing.T) {
+	svc := NewService(nil, nil, nil, auth.NewService(nil, nil, nil, auth.Config{}))
+
+	// Degraded mode returns 503.
+	rec503 := httptest.NewRecorder()
+	req503 := httptest.NewRequest(http.MethodPost, "/posts", strings.NewReader(`{}`))
+	svc.HandlePosts(rec503, req503)
+	if rec503.Code != http.StatusServiceUnavailable {
+		t.Fatalf("degraded POST /posts: got %d, want 503", rec503.Code)
+	}
+
+	longCaption := strings.Repeat("ã", 501)
+	cases := []struct {
+		name     string
+		body     string
+		wantCode int
+	}{
+		{"empty product_id", `{"product_id":" ","type":"photos","items":[{"content_type":"image/jpeg"},{"content_type":"image/jpeg"},{"content_type":"image/jpeg"}]}`, 400},
+		{"caption > 500 runes", `{"product_id":"P1","type":"photos","caption":"` + longCaption + `","items":[{"content_type":"image/jpeg"},{"content_type":"image/jpeg"},{"content_type":"image/jpeg"}]}`, 400},
+		{"invalid type", `{"product_id":"P1","type":"gif","items":[{"content_type":"image/gif"}]}`, 400},
+		{"photos too few (2)", `{"product_id":"P1","type":"photos","items":[{"content_type":"image/jpeg"},{"content_type":"image/jpeg"}]}`, 400},
+		{"photos too many (6)", `{"product_id":"P1","type":"photos","items":[{"content_type":"image/jpeg"},{"content_type":"image/jpeg"},{"content_type":"image/jpeg"},{"content_type":"image/jpeg"},{"content_type":"image/jpeg"},{"content_type":"image/jpeg"}]}`, 400},
+		{"video 0 items", `{"product_id":"P1","type":"video","items":[]}`, 400},
+		{"video 2 items", `{"product_id":"P1","type":"video","items":[{"content_type":"video/mp4"},{"content_type":"video/mp4"}]}`, 400},
+		{"unsupported photo mime", `{"product_id":"P1","type":"photos","items":[{"content_type":"image/bmp"},{"content_type":"image/jpeg"},{"content_type":"image/jpeg"}]}`, 415},
+		{"unsupported video mime", `{"product_id":"P1","type":"video","items":[{"content_type":"video/avi"}]}`, 415},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/posts", strings.NewReader(tc.body))
+			req = req.WithContext(auth.WithIdentity(req.Context(), "u1", ""))
+			rec := httptest.NewRecorder()
+			svc.createPost(rec, req, "u1")
+			if rec.Code != tc.wantCode {
+				t.Fatalf("%s: got %d, want %d (body=%s)", tc.name, rec.Code, tc.wantCode, rec.Body.String())
+			}
+		})
+	}
+
+	// HandleMeLikes / HandleMeBookmarks 405 with commentStoreOverride.
+	svc.SetCommentStoreOverride(newMemCommentStore())
+	req := httptest.NewRequest(http.MethodPost, "/me/likes", nil)
+	req.Header.Set("X-User-Id", "u1")
+	rec := httptest.NewRecorder()
+	svc.HandleMeLikes(rec, req)
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST /me/likes: got %d, want 405", rec.Code)
+	}
+	req = httptest.NewRequest(http.MethodPost, "/me/bookmarks", nil)
+	req.Header.Set("X-User-Id", "u1")
+	rec = httptest.NewRecorder()
+	svc.HandleMeBookmarks(rec, req)
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST /me/bookmarks: got %d, want 405", rec.Code)
 	}
 }

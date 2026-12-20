@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/bemol/bmltok-api/internal/auth"
+	"github.com/bemol/bmltok-api/internal/social"
 )
 
 func TestRecommenderConfigValidation(t *testing.T) {
@@ -197,8 +198,8 @@ func TestInterleaveFeedRespectsDynamicGap(t *testing.T) {
 		{Type: "product", ProductID: "p6"},
 	}
 	posts := []eligiblePost{
-		{doc: PostDoc{ID: "post1", ProductID: "x1"}},
-		{doc: PostDoc{ID: "post2", ProductID: "x2"}},
+		{doc: social.PostDoc{ID: "post1", ProductID: "x1"}},
+		{doc: social.PostDoc{ID: "post2", ProductID: "x2"}},
 	}
 
 	// Gap = 2: 1 post every 2 products

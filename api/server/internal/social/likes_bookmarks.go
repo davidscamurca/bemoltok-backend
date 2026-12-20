@@ -1,4 +1,4 @@
-package main
+package social
 
 import (
 	"context"
@@ -13,6 +13,7 @@ import (
 
 	"github.com/bemol/bmltok-api/internal/auth"
 	"github.com/bemol/bmltok-api/internal/profile"
+	"github.com/bemol/bmltok-api/internal/httpx"
 )
 
 // Social features: likes, bookmarks and comments persisted per user / product
@@ -78,39 +79,39 @@ func (r createCommentRequest) hasForbiddenClientFields() bool {
 }
 
 func decodeCreateCommentRequest(w http.ResponseWriter, r *http.Request) (createCommentRequest, bool) {
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBody))
+	body, err := io.ReadAll(io.LimitReader(r.Body, httpx.MaxRequestBody))
 	if err != nil {
-		writeJSON(w, 400, map[string]string{"error": "invalid body"})
+		httpx.WriteJSON(w, 400, map[string]string{"error": "invalid body"})
 		return createCommentRequest{}, false
 	}
 	var req createCommentRequest
 	if err := json.Unmarshal(body, &req); err != nil {
-		writeJSON(w, 400, map[string]string{"error": "invalid JSON: " + err.Error()})
+		httpx.WriteJSON(w, 400, map[string]string{"error": "invalid JSON: " + err.Error()})
 		return createCommentRequest{}, false
 	}
 	if req.hasForbiddenClientFields() {
-		writeJSON(w, 400, map[string]string{"error": "client cannot set moderation or identity fields"})
+		httpx.WriteJSON(w, 400, map[string]string{"error": "client cannot set moderation or identity fields"})
 		return createCommentRequest{}, false
 	}
 	return req, true
 }
 
-func (srv *Server) requireUID(w http.ResponseWriter, r *http.Request) (string, bool) {
-	uid, ok := srv.authService().Identify(r)
+func (s *Service) requireUID(w http.ResponseWriter, r *http.Request) (string, bool) {
+	uid, ok := s.authSvc.Identify(r)
 	if !ok {
-		writeJSON(w, 401, map[string]string{"error": "missing identity"})
+		httpx.WriteJSON(w, 401, map[string]string{"error": "missing identity"})
 		return "", false
 	}
-	if srv.fb == nil && srv.commentStoreOverride == nil {
-		writeJSON(w, 503, map[string]string{"error": "store not available"})
+	if s.fs == nil && s.commentStoreOverride == nil {
+		httpx.WriteJSON(w, 503, map[string]string{"error": "store not available"})
 		return "", false
 	}
 	return uid, true
 }
 
 // GET /me/likes  |  PUT|DELETE /me/likes/{productId}
-func (srv *Server) handleMeLikes(w http.ResponseWriter, r *http.Request) {
-	uid, ok := srv.requireUID(w, r)
+func (s *Service) HandleMeLikes(w http.ResponseWriter, r *http.Request) {
+	uid, ok := s.requireUID(w, r)
 	if !ok {
 		return
 	}
@@ -119,32 +120,32 @@ func (srv *Server) handleMeLikes(w http.ResponseWriter, r *http.Request) {
 
 	switch {
 	case path == "" && r.Method == http.MethodGet:
-		ids, err := srv.listUserProductIDs(r.Context(), uid, likesSubcollection)
+		ids, err := s.listUserProductIDs(r.Context(), uid, likesSubcollection)
 		if err != nil {
-			writeJSON(w, 500, map[string]string{"error": err.Error()})
+			httpx.WriteJSON(w, 500, map[string]string{"error": err.Error()})
 			return
 		}
-		writeJSON(w, 200, map[string]interface{}{"product_ids": ids})
+		httpx.WriteJSON(w, 200, map[string]interface{}{"product_ids": ids})
 	case path != "" && r.Method == http.MethodPut:
-		if err := srv.setUserProductFlag(r.Context(), uid, likesSubcollection, path, true); err != nil {
-			writeJSON(w, 500, map[string]string{"error": err.Error()})
+		if err := s.setUserProductFlag(r.Context(), uid, likesSubcollection, path, true); err != nil {
+			httpx.WriteJSON(w, 500, map[string]string{"error": err.Error()})
 			return
 		}
-		writeJSON(w, 200, map[string]string{"status": "ok"})
+		httpx.WriteJSON(w, 200, map[string]string{"status": "ok"})
 	case path != "" && r.Method == http.MethodDelete:
-		if err := srv.setUserProductFlag(r.Context(), uid, likesSubcollection, path, false); err != nil {
-			writeJSON(w, 500, map[string]string{"error": err.Error()})
+		if err := s.setUserProductFlag(r.Context(), uid, likesSubcollection, path, false); err != nil {
+			httpx.WriteJSON(w, 500, map[string]string{"error": err.Error()})
 			return
 		}
-		writeJSON(w, 200, map[string]string{"status": "ok"})
+		httpx.WriteJSON(w, 200, map[string]string{"status": "ok"})
 	default:
-		writeJSON(w, 405, map[string]string{"error": "method not allowed"})
+		httpx.WriteJSON(w, 405, map[string]string{"error": "method not allowed"})
 	}
 }
 
 // GET /me/bookmarks  |  PUT|DELETE /me/bookmarks/{productId}
-func (srv *Server) handleMeBookmarks(w http.ResponseWriter, r *http.Request) {
-	uid, ok := srv.requireUID(w, r)
+func (s *Service) HandleMeBookmarks(w http.ResponseWriter, r *http.Request) {
+	uid, ok := s.requireUID(w, r)
 	if !ok {
 		return
 	}
@@ -153,31 +154,31 @@ func (srv *Server) handleMeBookmarks(w http.ResponseWriter, r *http.Request) {
 
 	switch {
 	case path == "" && r.Method == http.MethodGet:
-		ids, err := srv.listUserProductIDs(r.Context(), uid, bookmarksSubcollection)
+		ids, err := s.listUserProductIDs(r.Context(), uid, bookmarksSubcollection)
 		if err != nil {
-			writeJSON(w, 500, map[string]string{"error": err.Error()})
+			httpx.WriteJSON(w, 500, map[string]string{"error": err.Error()})
 			return
 		}
-		writeJSON(w, 200, map[string]interface{}{"product_ids": ids})
+		httpx.WriteJSON(w, 200, map[string]interface{}{"product_ids": ids})
 	case path != "" && r.Method == http.MethodPut:
-		if err := srv.setUserProductFlag(r.Context(), uid, bookmarksSubcollection, path, true); err != nil {
-			writeJSON(w, 500, map[string]string{"error": err.Error()})
+		if err := s.setUserProductFlag(r.Context(), uid, bookmarksSubcollection, path, true); err != nil {
+			httpx.WriteJSON(w, 500, map[string]string{"error": err.Error()})
 			return
 		}
-		writeJSON(w, 200, map[string]string{"status": "ok"})
+		httpx.WriteJSON(w, 200, map[string]string{"status": "ok"})
 	case path != "" && r.Method == http.MethodDelete:
-		if err := srv.setUserProductFlag(r.Context(), uid, bookmarksSubcollection, path, false); err != nil {
-			writeJSON(w, 500, map[string]string{"error": err.Error()})
+		if err := s.setUserProductFlag(r.Context(), uid, bookmarksSubcollection, path, false); err != nil {
+			httpx.WriteJSON(w, 500, map[string]string{"error": err.Error()})
 			return
 		}
-		writeJSON(w, 200, map[string]string{"status": "ok"})
+		httpx.WriteJSON(w, 200, map[string]string{"status": "ok"})
 	default:
-		writeJSON(w, 405, map[string]string{"error": "method not allowed"})
+		httpx.WriteJSON(w, 405, map[string]string{"error": "method not allowed"})
 	}
 }
 
-func (srv *Server) listUserProductIDs(ctx context.Context, uid, sub string) ([]string, error) {
-	iter := srv.fb.Firestore.Collection(profile.UsersCollection).Doc(uid).Collection(sub).Documents(ctx)
+func (s *Service) listUserProductIDs(ctx context.Context, uid, sub string) ([]string, error) {
+	iter := s.fs.Collection(profile.UsersCollection).Doc(uid).Collection(sub).Documents(ctx)
 	defer iter.Stop()
 	out := make([]string, 0)
 	for {
@@ -193,12 +194,12 @@ func (srv *Server) listUserProductIDs(ctx context.Context, uid, sub string) ([]s
 	return out, nil
 }
 
-func (srv *Server) setUserProductFlag(ctx context.Context, uid, sub, productID string, on bool) error {
+func (s *Service) setUserProductFlag(ctx context.Context, uid, sub, productID string, on bool) error {
 	productID = strings.TrimSpace(productID)
 	if productID == "" {
 		return nil
 	}
-	ref := srv.fb.Firestore.Collection(profile.UsersCollection).Doc(uid).Collection(sub).Doc(productID)
+	ref := s.fs.Collection(profile.UsersCollection).Doc(uid).Collection(sub).Doc(productID)
 	if !on {
 		_, err := ref.Delete(ctx)
 		return err
@@ -212,63 +213,63 @@ func (srv *Server) setUserProductFlag(ctx context.Context, uid, sub, productID s
 
 // GET|POST /products/{productId}/comments
 // PUT|DELETE /products/{productId}/comments/{commentId}/like
-func (srv *Server) handleProductComments(w http.ResponseWriter, r *http.Request) {
-	uid, ok := srv.requireUID(w, r)
+func (s *Service) HandleProductComments(w http.ResponseWriter, r *http.Request) {
+	uid, ok := s.requireUID(w, r)
 	if !ok {
 		return
 	}
 	rest := strings.TrimPrefix(r.URL.Path, "/products/")
 	parts := strings.Split(strings.Trim(rest, "/"), "/")
 	if len(parts) < 2 || parts[1] != "comments" {
-		writeJSON(w, 404, map[string]string{"error": "not found"})
+		httpx.WriteJSON(w, 404, map[string]string{"error": "not found"})
 		return
 	}
 	productID := parts[0]
 	if productID == "" {
-		writeJSON(w, 400, map[string]string{"error": "missing product_id"})
+		httpx.WriteJSON(w, 400, map[string]string{"error": "missing product_id"})
 		return
 	}
 
 	if len(parts) >= 4 && parts[3] == "like" {
 		commentID := parts[2]
 		if commentID == "" {
-			writeJSON(w, 400, map[string]string{"error": "missing comment_id"})
+			httpx.WriteJSON(w, 400, map[string]string{"error": "missing comment_id"})
 			return
 		}
 		switch r.Method {
 		case http.MethodPut:
-			if err := srv.commentStore().setCommentLike(r.Context(), productID, commentID, uid, true); err != nil {
+			if err := s.commentStore().setCommentLike(r.Context(), productID, commentID, uid, true); err != nil {
 				code, msg := mapCommentStoreError(err)
-				writeJSON(w, code, map[string]string{"error": msg})
+				httpx.WriteJSON(w, code, map[string]string{"error": msg})
 				return
 			}
-			writeJSON(w, 200, map[string]string{"status": "ok"})
+			httpx.WriteJSON(w, 200, map[string]string{"status": "ok"})
 		case http.MethodDelete:
-			if err := srv.commentStore().setCommentLike(r.Context(), productID, commentID, uid, false); err != nil {
+			if err := s.commentStore().setCommentLike(r.Context(), productID, commentID, uid, false); err != nil {
 				code, msg := mapCommentStoreError(err)
-				writeJSON(w, code, map[string]string{"error": msg})
+				httpx.WriteJSON(w, code, map[string]string{"error": msg})
 				return
 			}
-			writeJSON(w, 200, map[string]string{"status": "ok"})
+			httpx.WriteJSON(w, 200, map[string]string{"status": "ok"})
 		default:
-			writeJSON(w, 405, map[string]string{"error": "method not allowed"})
+			httpx.WriteJSON(w, 405, map[string]string{"error": "method not allowed"})
 		}
 		return
 	}
 
 	if len(parts) != 2 {
-		writeJSON(w, 404, map[string]string{"error": "not found"})
+		httpx.WriteJSON(w, 404, map[string]string{"error": "not found"})
 		return
 	}
 
 	switch r.Method {
 	case http.MethodGet:
-		items, err := srv.commentStore().listComments(r.Context(), productID, uid)
+		items, err := s.commentStore().listComments(r.Context(), productID, uid)
 		if err != nil {
-			writeJSON(w, 500, map[string]string{"error": err.Error()})
+			httpx.WriteJSON(w, 500, map[string]string{"error": err.Error()})
 			return
 		}
-		writeJSON(w, 200, map[string]interface{}{"comments": items})
+		httpx.WriteJSON(w, 200, map[string]interface{}{"comments": items})
 	case http.MethodPost:
 		req, ok := decodeCreateCommentRequest(w, r)
 		if !ok {
@@ -276,11 +277,11 @@ func (srv *Server) handleProductComments(w http.ResponseWriter, r *http.Request)
 		}
 		text := strings.TrimSpace(req.Text)
 		if text == "" || len(text) > 2000 {
-			writeJSON(w, 400, map[string]string{"error": "invalid text"})
+			httpx.WriteJSON(w, 400, map[string]string{"error": "invalid text"})
 			return
 		}
 		email := auth.EmailFromContext(r.Context())
-		c, err := srv.commentStore().createComment(
+		c, err := s.commentStore().createComment(
 			r.Context(),
 			uid,
 			email,
@@ -294,11 +295,11 @@ func (srv *Server) handleProductComments(w http.ResponseWriter, r *http.Request)
 				log.Printf("create comment: %v", err)
 				msg = "failed to create comment"
 			}
-			writeJSON(w, code, map[string]string{"error": msg})
+			httpx.WriteJSON(w, code, map[string]string{"error": msg})
 			return
 		}
-		writeJSON(w, 201, c)
+		httpx.WriteJSON(w, 201, c)
 	default:
-		writeJSON(w, 405, map[string]string{"error": "method not allowed"})
+		httpx.WriteJSON(w, 405, map[string]string{"error": "method not allowed"})
 	}
 }
