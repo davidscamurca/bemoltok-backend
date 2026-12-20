@@ -13,6 +13,7 @@ import (
 	"cloud.google.com/go/firestore"
 
 	"github.com/bemol/bmltok-api/internal/auth"
+	"github.com/bemol/bmltok-api/internal/catalog"
 )
 
 const (
@@ -140,13 +141,13 @@ func (srv *Server) handleFeed(w http.ResponseWriter, r *http.Request) {
 	}
 
 	products := make([]feedItem, 0, len(recs))
-	var availMap map[string]skuAvailability
+	var availMap map[string]catalog.SKUAvailability
 	if srv.vtex != nil && srv.filterVtexStock {
 		refIDs := make([]string, 0, len(recs))
 		for _, rec := range recs {
 			refIDs = append(refIDs, rec.ProductID)
 		}
-		availMap = srv.vtex.resolveAvailabilityBatch(refIDs)
+		availMap = srv.vtex.ResolveAvailabilityBatch(refIDs)
 	}
 
 	for _, rec := range recs {
@@ -250,9 +251,9 @@ func (srv *Server) handleFeedV2(w http.ResponseWriter, r *http.Request, uid stri
 		eligible = nil
 	}
 
-	var availMap map[string]skuAvailability
+	var availMap map[string]catalog.SKUAvailability
 	if srv.vtex != nil && srv.filterVtexStock && len(refIDs) > 0 {
-		availMap = srv.vtex.resolveAvailabilityBatch(refIDs)
+		availMap = srv.vtex.ResolveAvailabilityBatch(refIDs)
 	}
 
 	products := make([]feedItem, 0, len(ranked))
@@ -333,10 +334,12 @@ func (srv *Server) productSnapshot(productID, name string, price *float64) feedP
 	return srv.productSnapshotWithAvail(productID, name, price, nil)
 }
 
-func (srv *Server) productSnapshotWithAvail(productID, name string, price *float64, avail *skuAvailability) feedProductSnapshot {
-	srv.idxMu.RLock()
-	meta, ok := srv.idx.Meta[productID]
-	srv.idxMu.RUnlock()
+func (srv *Server) productSnapshotWithAvail(productID, name string, price *float64, avail *catalog.SKUAvailability) feedProductSnapshot {
+	var meta catalog.ProductMeta
+	var ok bool
+	if idx := srv.getIndex(); idx != nil {
+		meta, ok = idx.Meta[productID]
+	}
 	displayName := name
 	var p *float64
 	if ok && meta.Name != "" {
@@ -373,7 +376,7 @@ func (srv *Server) productSnapshotWithAvail(productID, name string, price *float
 		return snap
 	}
 	if srv.vtex != nil {
-		if img := srv.vtex.skuImageURL(productID); img != "" {
+		if img := srv.vtex.SKUImageURL(productID); img != "" {
 			snap.ImageURL = img
 		}
 	}
@@ -397,7 +400,7 @@ func (srv *Server) loadEligiblePosts(ctx context.Context, pool, similar map[stri
 		return nil, err
 	}
 	authorLabels := srv.loadAuthorLabels(ctx, docs)
-	var postAvail map[string]skuAvailability
+	var postAvail map[string]catalog.SKUAvailability
 	if srv.vtex != nil && srv.filterVtexStock {
 		var postRefIDs []string
 		for _, d := range docs {
@@ -412,7 +415,7 @@ func (srv *Server) loadEligiblePosts(ctx context.Context, pool, similar map[stri
 			}
 		}
 		if len(postRefIDs) > 0 {
-			postAvail = srv.vtex.resolveAvailabilityBatch(postRefIDs)
+			postAvail = srv.vtex.ResolveAvailabilityBatch(postRefIDs)
 		}
 	}
 

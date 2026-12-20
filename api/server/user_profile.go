@@ -7,11 +7,11 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode"
-
+	
 	"cloud.google.com/go/firestore"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"github.com/bemol/bmltok-api/internal/catalog"
 )
 
 const (
@@ -258,146 +258,6 @@ func (p *UserAffinityProfile) SeenCount(productID string) int {
 	return p.SeenCounts[productID]
 }
 
-var ptStopwords = map[string]struct{}{
-	// Preposições / artigos PT-BR & EN
-	"de": {}, "da": {}, "do": {}, "das": {}, "dos": {},
-	"para": {}, "pra": {}, "com": {}, "sem": {}, "em": {},
-	"no": {}, "na": {}, "nos": {}, "nas": {}, "por": {},
-	"ao": {}, "aos": {}, "um": {}, "uma": {}, "uns": {}, "umas": {},
-	"ou": {}, "que": {}, "se": {}, "the": {}, "and": {}, "for": {},
-	// Sufixos internos SAP / Marketplace / cores / voltagem da Bemol (ruído)
-	"bi": {}, "mbi": {}, "ebi": {}, "abi": {}, "asbi": {}, "mp": {},
-	"pt": {}, "br": {}, "az": {}, "vm": {}, "cz": {}, "vd": {}, "rs": {},
-	"ro": {}, "li": {}, "pr": {}, "bg": {}, "am": {}, "lj": {}, "dl": {},
-	"biv": {}, "bivolt": {}, "110v": {}, "127v": {}, "220v": {},
-	"preto": {}, "branco": {}, "azul": {}, "cinza": {}, "vermelho": {},
-	"rosa": {}, "prata": {}, "inox": {}, "dourado": {}, "bege": {},
-	"jg": {}, "cj": {}, "cx": {}, "un": {}, "kit": {}, "cxs": {},
-}
-
-// shortTokensAllowed preserves meaningful 2-character retail/brand tokens.
-var shortTokensAllowed = map[string]struct{}{
-	"tv": {}, "lg": {}, "hp": {}, "hd": {}, "4k": {}, "8k": {}, "5g": {}, "pc": {},
-}
-
-// Subcategory split keyword tables for the 5 "umbrella" SAP departments in Bemol's catalog.
-var subcategoryRules = map[string][]struct {
-	subCat   string
-	keywords []string
-}{
-	"102": {{
-		subCat: "102_auto",
-		keywords: []string{
-			"automot", "p/auto", "p/ auto", "carro", "veicul", "taramps", "stetsom",
-			"pioneer", "central mult", "subwoofer", "corneta", "amplif", "modulo",
-			"alto-falante", "alto falante", "tweeter", "driver", "cd player", "radio p/auto",
-			"som auto", "multimidia",
-		},
-	}},
-	"117": {{
-		subCat:   "117_clima",
-		keywords: []string{"split", "ar cond", "ar-cond", "climatizador", "cortina de ar", "inverter", "btus", "btu"},
-	}},
-	"113": {{
-		subCat:   "113_jardim",
-		keywords: []string{"vaso", "jardim", "grama", "mangueira", "regador", "semente", "adubo", "planta", "substrato", "podador"},
-	}},
-	"134": {{
-		subCat:   "134_limpeza",
-		keywords: []string{"detergente", "sabao", "amaciante", "desinfetante", "lava roupa", "lava-roupa", "incenso", "esponja", "agua sanitaria", "alvejante", "limpa "},
-	}},
-	"114": {{
-		subCat:   "114_3d",
-		keywords: []string{"filamento", "impressora 3d", "resina 3d", "pla ", "petg"},
-	}},
-}
-
-func effectiveProductCategory(rawCat, productName string) string {
-	cat := strings.TrimSpace(rawCat)
-	rules, hasRules := subcategoryRules[cat]
-	if !hasRules || productName == "" {
-		return cat
-	}
-	var b strings.Builder
-	b.Grow(len(productName))
-	for _, r := range productName {
-		b.WriteRune(stripAccentsRune(r))
-	}
-	norm := b.String()
-	for _, rule := range rules {
-		for _, kw := range rule.keywords {
-			if strings.Contains(norm, kw) {
-				return rule.subCat
-			}
-		}
-	}
-	return cat
-}
-
-func stripAccentsRune(r rune) rune {
-	switch r {
-	case 'á', 'à', 'â', 'ã', 'ä', 'Á', 'À', 'Â', 'Ã', 'Ä':
-		return 'a'
-	case 'é', 'è', 'ê', 'ë', 'É', 'È', 'Ê', 'Ë':
-		return 'e'
-	case 'í', 'ì', 'î', 'ï', 'Í', 'Ì', 'Î', 'Ï':
-		return 'i'
-	case 'ó', 'ò', 'ô', 'õ', 'ö', 'Ó', 'Ò', 'Ô', 'Õ', 'Ö':
-		return 'o'
-	case 'ú', 'ù', 'û', 'ü', 'Ú', 'Ù', 'Û', 'Ü':
-		return 'u'
-	case 'ç', 'Ç':
-		return 'c'
-	case 'ñ', 'Ñ':
-		return 'n'
-	default:
-		return unicode.ToLower(r)
-	}
-}
-
-func tokenizeProduct(name, brand string) []string {
-	combined := strings.TrimSpace(name + " " + brand)
-	if combined == "" {
-		return nil
-	}
-	var b strings.Builder
-	b.Grow(len(combined))
-	for _, r := range combined {
-		mapped := stripAccentsRune(r)
-		if (mapped >= 'a' && mapped <= 'z') || (mapped >= '0' && mapped <= '9') {
-			b.WriteRune(mapped)
-		} else {
-			b.WriteByte(' ')
-		}
-	}
-	parts := strings.Fields(b.String())
-	if len(parts) == 0 {
-		return nil
-	}
-	seen := make(map[string]struct{}, len(parts))
-	out := make([]string, 0, len(parts))
-	for _, tok := range parts {
-		if len(tok) < 2 {
-			continue
-		}
-		if len(tok) == 2 {
-			isNum := tok[0] >= '0' && tok[0] <= '9' && tok[1] >= '0' && tok[1] <= '9'
-			if _, ok := shortTokensAllowed[tok]; !ok && !isNum {
-				continue
-			}
-		}
-		if _, stop := ptStopwords[tok]; stop {
-			continue
-		}
-		if _, dup := seen[tok]; dup {
-			continue
-		}
-		seen[tok] = struct{}{}
-		out = append(out, tok)
-	}
-	return out
-}
-
 type UserProfileStore struct {
 	mu         sync.Mutex
 	profiles   map[string]*UserAffinityProfile
@@ -544,7 +404,7 @@ func (s *UserProfileStore) ApplyEvent(
 	if name == "" {
 		name = productName
 	}
-	effCat := effectiveProductCategory(ev.Category, name)
+	effCat := catalog.EffectiveProductCategory(ev.Category, name)
 	if effCat != "" && w != 0 {
 		prev := p.CategoryScores[effCat]
 		decayed := prev.Score * timeDecayFactor(prev.UpdatedAt, now, weights.HalfLifeHours)
@@ -555,7 +415,7 @@ func (s *UserProfileStore) ApplyEvent(
 	}
 
 	// 3. Update TokenScores from product name/brand
-	tokens := tokenizeProduct(name, productBrand)
+	tokens := catalog.TokenizeProduct(name, productBrand)
 	if len(tokens) > 0 && w != 0 {
 		perToken := w / float64(len(tokens))
 		for _, tok := range tokens {

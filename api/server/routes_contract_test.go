@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/bemol/bmltok-api/internal/auth"
+	"github.com/bemol/bmltok-api/internal/catalog"
 )
 
 func writeFloat32Bin(t *testing.T, path string, vals []float32) {
@@ -29,7 +30,7 @@ func writeFloat32Bin(t *testing.T, path string, vals []float32) {
 
 func writeTestArtifacts(t *testing.T, dir string, legacy bool) {
 	t.Helper()
-	meta := Meta{NClients: 2, NProducts: 3, Dims: 4, HybridAlpha: 0.7}
+	meta := catalog.Meta{NClients: 2, NProducts: 3, Dims: 4, HybridAlpha: 0.7}
 	if legacy {
 		meta.HybridAlpha = 0 // forces default 0.7
 	}
@@ -67,7 +68,7 @@ func writeTestArtifacts(t *testing.T, dir string, legacy bool) {
 		_ = os.WriteFile(filepath.Join(dir, "product_meta.json"), b, 0o600)
 	} else {
 		p1, p2, p3 := 100.0, 200.0, 300.0
-		pm := map[string]ProductMeta{
+		pm := map[string]catalog.ProductMeta{
 			"P1": {Name: "Produto Um", Category: "126", Price: &p1},
 			"P2": {Name: "Produto Dois", Category: "130", Price: &p2},
 			"P3": {Name: "Produto Tres", Category: "114", Price: &p3},
@@ -82,12 +83,12 @@ func newDegradedContractServer(t *testing.T, authRequired bool) *Server {
 	t.Helper()
 	dir := t.TempDir()
 	writeTestArtifacts(t, dir, false)
-	idx, err := loadIndex(dir)
+	idx, err := catalog.LoadIndex(dir)
 	if err != nil {
 		t.Fatalf("loadIndex: %v", err)
 	}
 	srv := &Server{
-		idx:             idx,
+		indexStore:      catalog.NewIndexStore(idx),
 		artifactsDir:    dir,
 		productStats:    make(map[string]ProductStats),
 		clientIDCache:   make(map[string]string),

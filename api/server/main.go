@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -20,9 +19,9 @@ import (
 	"sync"
 	"syscall"
 	"time"
-	"unsafe"
 
 	"github.com/bemol/bmltok-api/internal/auth"
+	"github.com/bemol/bmltok-api/internal/catalog"
 	"github.com/bemol/bmltok-api/internal/httpx"
 	"github.com/bemol/bmltok-api/internal/media"
 )
@@ -43,42 +42,11 @@ const (
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
-type Meta struct {
-	Dims        int     `json:"dims"`
-	NClients    int     `json:"n_clients"`
-	NProducts   int     `json:"n_products"`
-	HybridAlpha float32 `json:"hybrid_alpha"`
-}
-
-// ProductMeta holds per-product metadata returned with recommendations.
-// Supports both the legacy format (map[string]string) and the new format
-// (map[string]ProductMeta) produced by export.py.
-type ProductMeta struct {
-	Name     string   `json:"name"`
-	Category string   `json:"category"`
-	Price    *float64 `json:"price,omitempty"`
-}
-
 // ProductStats holds UCB1 accumulators for one product, sourced from the
 // product_stats Firestore collection and refreshed every statsRefreshRate.
 type ProductStats struct {
 	Impressions     int64
 	PositiveSignals float64
-}
-
-// Index is the in-memory recommendation index loaded from disk artifacts.
-// Hot-swappable via POST /admin/reload.
-type Index struct {
-	ClientMap  map[string]int
-	ProductMap map[string]int
-	ClientEmb  []float32
-	ProductEmb []float32
-	ProductPop []float32 // normalized popularity from historical sales
-	ClientIDs  []string
-	ProductIDs []string
-	Meta       map[string]ProductMeta
-	Dims       int
-	Alpha      float32
 }
 
 // Recommendation is one item in the ranked feed returned to the Flutter app.
@@ -153,9 +121,8 @@ type ExperimentsResponse struct {
 // ── Server ────────────────────────────────────────────────────────────────────
 
 type Server struct {
-	// Hot-swappable index protected by idxMu.
-	idxMu sync.RWMutex
-	idx   *Index
+	// Hot-swappable index encapsulated in IndexStore.
+	indexStore *catalog.IndexStore
 
 	// UCB stats refreshed from Firestore every statsRefreshRate.
 	// ucbScores is aligned 1:1 with idx.ProductIDs at the time of the last refresh.
@@ -190,7 +157,7 @@ type Server struct {
 
 	// vtex proxies catalog SKU/search so AppKey/AppToken stay server-side.
 	// nil when VTEX_APP_KEY / VTEX_APP_TOKEN are unset (catalog routes → 503).
-	vtex            *vtexCatalog
+	vtex            *catalog.VTEXClient
 	filterVtexStock bool
 
 	// besearch proxies /besearch/v1/* to Bemol's BeSearch APIM using Entra ID
@@ -271,150 +238,15 @@ func (t *topK) sorted() []scored {
 	return res
 }
 
-// ── Loading ───────────────────────────────────────────────────────────────────
-
-func loadEmbeddings(path string, n, dims int) ([]float32, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("reading %s: %w", path, err)
+func (srv *Server) getIndex() *catalog.Index {
+	if srv.indexStore == nil {
+		return nil
 	}
-	expected := n * dims * 4
-	if len(data) != expected {
-		return nil, fmt.Errorf("%s: expected %d bytes, got %d", path, expected, len(data))
-	}
-	embs := make([]float32, n*dims)
-	dst := unsafe.Slice((*byte)(unsafe.Pointer(&embs[0])), len(data))
-	copy(dst, data)
-	return embs, nil
+	return srv.indexStore.Get()
 }
 
-func loadIDs(path string) ([]string, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("reading %s: %w", path, err)
-	}
-	var ids []string
-	if err := json.Unmarshal(data, &ids); err != nil {
-		var intIDs []int64
-		if err2 := json.Unmarshal(data, &intIDs); err2 != nil {
-			return nil, fmt.Errorf("parsing %s: %w", path, err)
-		}
-		ids = make([]string, len(intIDs))
-		for i, v := range intIDs {
-			ids[i] = strconv.FormatInt(v, 10)
-		}
-	}
-	return ids, nil
-}
+// ── UCB1 ──────────────────────────────────────────────────────────────────────
 
-// loadProductMeta reads product_meta.json. Supports both formats:
-//   - Legacy: map[string]string  → only name, no category/price
-//   - New:    map[string]ProductMeta → name + category + price
-func loadProductMeta(path string) (map[string]ProductMeta, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("reading %s: %w", path, err)
-	}
-
-	// Peek at the first value to detect format.
-	var raw map[string]json.RawMessage
-	if err := json.Unmarshal(data, &raw); err != nil {
-		return nil, fmt.Errorf("parsing %s: %w", path, err)
-	}
-
-	result := make(map[string]ProductMeta, len(raw))
-	for pid, v := range raw {
-		var pm ProductMeta
-		if err := json.Unmarshal(v, &pm); err == nil && (pm.Name != "" || pm.Category != "") {
-			// New format: {"name":..., "category":..., "price":...}
-			result[pid] = pm
-		} else {
-			// Legacy format: bare string
-			var name string
-			if err2 := json.Unmarshal(v, &name); err2 == nil {
-				result[pid] = ProductMeta{Name: name}
-			}
-		}
-	}
-	return result, nil
-}
-
-func loadIndex(dir string) (*Index, error) {
-	metaData, err := os.ReadFile(dir + "/meta.json")
-	if err != nil {
-		return nil, err
-	}
-	var meta Meta
-	if err := json.Unmarshal(metaData, &meta); err != nil {
-		return nil, err
-	}
-
-	clientIDs, err := loadIDs(dir + "/client_ids.json")
-	if err != nil {
-		return nil, err
-	}
-	productIDs, err := loadIDs(dir + "/product_ids.json")
-	if err != nil {
-		return nil, err
-	}
-
-	clientEmb, err := loadEmbeddings(dir+"/client_embeddings.bin", meta.NClients, meta.Dims)
-	if err != nil {
-		return nil, err
-	}
-	productEmb, err := loadEmbeddings(dir+"/product_embeddings.bin", meta.NProducts, meta.Dims)
-	if err != nil {
-		return nil, err
-	}
-
-	clientMap := make(map[string]int, len(clientIDs))
-	for i, id := range clientIDs {
-		clientMap[id] = i
-	}
-	productMap := make(map[string]int, len(productIDs))
-	for i, id := range productIDs {
-		productMap[id] = i
-	}
-
-	productMeta := make(map[string]ProductMeta)
-	if pm, err := loadProductMeta(dir + "/product_meta.json"); err == nil {
-		productMeta = pm
-		log.Printf("Product meta loaded: %d products", len(productMeta))
-	} else {
-		log.Printf("Warning: could not load product_meta.json: %v", err)
-	}
-
-	productPop := make([]float32, meta.NProducts)
-	popPath := dir + "/product_popularity.bin"
-	if popData, err := os.ReadFile(popPath); err == nil {
-		dst := unsafe.Slice((*byte)(unsafe.Pointer(&productPop[0])), meta.NProducts*4)
-		copy(dst, popData)
-		log.Printf("Product popularity loaded: %d products", len(productPop))
-	} else {
-		log.Printf("No product_popularity.bin found, using zeros")
-	}
-
-	alpha := meta.HybridAlpha
-	if alpha <= 0 || alpha > 1 {
-		alpha = 0.7
-	}
-
-	log.Printf("Index loaded: %d clients, %d products, dims=%d, alpha=%.2f",
-		meta.NClients, meta.NProducts, meta.Dims, alpha)
-
-	return &Index{
-		ClientMap:  clientMap,
-		ProductMap: productMap,
-		ClientEmb:  clientEmb,
-		ProductEmb: productEmb,
-		ProductPop: productPop,
-		ClientIDs:  clientIDs,
-		ProductIDs: productIDs,
-		Meta:       productMeta,
-		Dims:       meta.Dims,
-		Alpha:      alpha,
-	}, nil
-}
 
 // ── UCB1 ──────────────────────────────────────────────────────────────────────
 
@@ -462,9 +294,10 @@ func (srv *Server) refreshStats() error {
 		return fmt.Errorf("loading product_stats: %w", err)
 	}
 
-	srv.idxMu.RLock()
-	productIDs := srv.idx.ProductIDs
-	srv.idxMu.RUnlock()
+	var productIDs []string
+	if idx := srv.getIndex(); idx != nil {
+		productIDs = idx.ProductIDs
+	}
 
 	recCfg := srv.GetActiveRecommenderConfig()
 	c := recCfg.Recommendation.UcbC
@@ -516,9 +349,7 @@ var numWorkers = runtime.NumCPU()
 // The UCB1 term connects real-time interaction signals to the ranking.
 // Propensity is score[i] / sum(top-k scores), used for IPW in offline eval.
 func (srv *Server) Recommend(clientID string, k int) ([]Recommendation, error) {
-	srv.idxMu.RLock()
-	idx := srv.idx
-	srv.idxMu.RUnlock()
+	idx := srv.getIndex()
 
 	ci, ok := idx.ClientMap[clientID]
 	if !ok {
@@ -649,9 +480,7 @@ func (srv *Server) Recommend(clientID string, k int) ([]Recommendation, error) {
 // Similar returns the top-k products most similar to productID by embedding
 // distance. Does not apply UCB or popularity — pure content similarity.
 func (srv *Server) Similar(productID string, k int) ([]Recommendation, error) {
-	srv.idxMu.RLock()
-	idx := srv.idx
-	srv.idxMu.RUnlock()
+	idx := srv.getIndex()
 
 	pi, ok := idx.ProductMap[productID]
 	if !ok {
@@ -863,7 +692,7 @@ func (srv *Server) handleSimilar(w http.ResponseWriter, r *http.Request) {
 		for i, s := range sims {
 			refIDs[i] = s.ProductID
 		}
-		availMap := srv.vtex.resolveAvailabilityBatch(refIDs)
+		availMap := srv.vtex.ResolveAvailabilityBatch(refIDs)
 		filtered := make([]Recommendation, 0, k)
 		for _, s := range sims {
 			avail, ok := availMap[s.ProductID]
@@ -1108,11 +937,9 @@ func (srv *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var hasHistory bool
-	srv.idxMu.RLock()
-	if srv.idx != nil && profile.BemolClientID != "" {
-		_, hasHistory = srv.idx.ClientMap[profile.BemolClientID]
+	if idx := srv.getIndex(); idx != nil && profile.BemolClientID != "" {
+		_, hasHistory = idx.ClientMap[profile.BemolClientID]
 	}
-	srv.idxMu.RUnlock()
 	profile.HasPurchaseHistory = hasHistory
 
 	srv.hydrateAvatarURL(profile)
@@ -1138,9 +965,7 @@ func (srv *Server) handleOnboardingCategories(w http.ResponseWriter, r *http.Req
 		writeJSON(w, 405, map[string]string{"error": "method not allowed"})
 		return
 	}
-	srv.idxMu.RLock()
-	idx := srv.idx
-	srv.idxMu.RUnlock()
+	idx := srv.getIndex()
 	if idx == nil {
 		writeJSON(w, 200, map[string]interface{}{"categories": []onboardingCategoryItem{}})
 		return
@@ -1161,7 +986,7 @@ func (srv *Server) handleOnboardingCategories(w http.ResponseWriter, r *http.Req
 		key := strings.ToLower(raw)
 		entry, ok := agg[key]
 		if !ok {
-			entry = &catAgg{label: categoryDisplayName(raw)}
+			entry = &catAgg{label: catalog.CategoryDisplayName(raw)}
 			agg[key] = entry
 		}
 		entry.count++
@@ -1174,7 +999,7 @@ func (srv *Server) handleOnboardingCategories(w http.ResponseWriter, r *http.Req
 	// falling back to any non-numeric categories present in custom/test catalogs.
 	seen := make(map[string]struct{})
 	list := make([]onboardingCategoryItem, 0, 20)
-	for _, code := range onboardingCategoryOrder {
+	for _, code := range catalog.OnboardingCategoryOrder() {
 		if a, ok := agg[code]; ok && a.count > 0 {
 			seen[code] = struct{}{}
 			list = append(list, onboardingCategoryItem{
@@ -1283,9 +1108,7 @@ func (srv *Server) handleSetClientID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	srv.idxMu.RLock()
-	_, exists := srv.idx.ClientMap[clientID]
-	srv.idxMu.RUnlock()
+	exists := srv.indexStore.HasClient(clientID)
 	if !exists {
 		writeJSON(w, 422, map[string]string{"error": "ID_CLIENTE not found in recommendation index"})
 		return
@@ -1321,7 +1144,7 @@ func (srv *Server) handleAdminReload(w http.ResponseWriter, r *http.Request) {
 	log.Printf("Admin reload requested")
 	t0 := time.Now()
 
-	newIdx, err := loadIndex(srv.artifactsDir)
+	newIdx, err := catalog.LoadIndex(srv.artifactsDir)
 	if err != nil {
 		writeJSON(w, 500, map[string]string{"error": "reload failed: " + err.Error()})
 		return
@@ -1336,9 +1159,7 @@ func (srv *Server) handleAdminReload(w http.ResponseWriter, r *http.Request) {
 	recCfg := srv.GetActiveRecommenderConfig()
 	newUCB := buildUCBScores(newIdx.ProductIDs, stats, total, recCfg.Recommendation.UcbC, recCfg.Recommendation.UcbWarmThreshold)
 
-	srv.idxMu.Lock()
-	srv.idx = newIdx
-	srv.idxMu.Unlock()
+	srv.indexStore.Swap(newIdx)
 
 	srv.statsMu.Lock()
 	srv.ucbScores = newUCB
@@ -1374,7 +1195,7 @@ func main() {
 
 	log.Printf("Loading artifacts from %s ...", artifactsDir)
 	t0 := time.Now()
-	idx, err := loadIndex(artifactsDir)
+	idx, err := catalog.LoadIndex(artifactsDir)
 	if err != nil {
 		log.Fatalf("Failed to load index: %v", err)
 	}
@@ -1386,7 +1207,7 @@ func main() {
 	dirHMACSecret := os.Getenv("DIRECTORY_HMAC_SECRET")
 
 	srv := &Server{
-		idx:                 idx,
+		indexStore:          catalog.NewIndexStore(idx),
 		artifactsDir:        artifactsDir,
 		productStats:        make(map[string]ProductStats),
 		clientIDCache:       make(map[string]string),
@@ -1419,8 +1240,8 @@ func main() {
 	}
 
 	// VTEX catalog proxy. Optional: nil disables /catalog/* (503).
-	if srv.vtex = newVtexCatalog(); srv.vtex != nil {
-		log.Printf("VTEX catalog proxy enabled (host=%s)", srv.vtex.host)
+	if srv.vtex = catalog.NewVTEXClientFromEnv(); srv.vtex != nil {
+		log.Printf("VTEX catalog proxy enabled (host=%s)", srv.vtex.Host())
 	} else {
 		log.Printf("VTEX catalog proxy disabled (VTEX_APP_KEY/TOKEN unset)")
 	}
@@ -1578,9 +1399,10 @@ func (srv *Server) routes() *http.ServeMux {
 	mux.HandleFunc("/posts/", authSvc.Middleware(srv.handlePostsSub))
 
 	// VTEX catalog proxy (auth-only). Keys stay on the BFF; the app uses Bearer.
-	mux.HandleFunc("/catalog/products/batch", authSvc.Middleware(srv.handleCatalogProductsBatch))
-	mux.HandleFunc("/catalog/sku/", authSvc.Middleware(srv.handleCatalogSKU))
-	mux.HandleFunc("/catalog/search", authSvc.Middleware(srv.handleCatalogSearch))
+	catHandler := catalog.NewHandler(srv.vtex)
+	mux.HandleFunc("/catalog/products/batch", authSvc.Middleware(catHandler.HandleProductsBatch))
+	mux.HandleFunc("/catalog/sku/", authSvc.Middleware(catHandler.HandleSKU))
+	mux.HandleFunc("/catalog/search", authSvc.Middleware(catHandler.HandleSearch))
 
 	// BeSearch APIM proxy (auth-only). Entra ID + APIM keys stay on the BFF.
 	mux.HandleFunc("/besearch/v1/", authSvc.Middleware(srv.handleBesearchProxy))
@@ -1598,15 +1420,14 @@ func (srv *Server) applyEventToUserProfile(ctx context.Context, uid string, ev E
 	var prodEmb []float32
 	var prodName, prodBrand string
 
-	srv.idxMu.RLock()
-	if srv.idx != nil {
-		if pi, ok := srv.idx.ProductMap[ev.ProductID]; ok && srv.idx.Dims > 0 {
-			off := pi * srv.idx.Dims
-			if off+srv.idx.Dims <= len(srv.idx.ProductEmb) {
-				prodEmb = srv.idx.ProductEmb[off : off+srv.idx.Dims]
+	if idx := srv.getIndex(); idx != nil {
+		if pi, ok := idx.ProductMap[ev.ProductID]; ok && idx.Dims > 0 {
+			off := pi * idx.Dims
+			if off+idx.Dims <= len(idx.ProductEmb) {
+				prodEmb = idx.ProductEmb[off : off+idx.Dims]
 			}
 		}
-		if meta, ok := srv.idx.Meta[ev.ProductID]; ok {
+		if meta, ok := idx.Meta[ev.ProductID]; ok {
 			prodName = meta.Name
 			if ev.Category == "" {
 				ev.Category = meta.Category
@@ -1616,7 +1437,6 @@ func (srv *Server) applyEventToUserProfile(ctx context.Context, uid string, ev E
 			}
 		}
 	}
-	srv.idxMu.RUnlock()
 
 	srv.profiles.ApplyEvent(ctx, uid, ev, prodEmb, prodName, prodBrand, DefaultEventWeights())
 }

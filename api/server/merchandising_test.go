@@ -7,14 +7,16 @@ import (
 	"net/http/httptest"
 	"testing"
 	"time"
+
+	"github.com/bemol/bmltok-api/internal/catalog"
 )
 
-func newTestMerchIndex() *Index {
+func newTestMerchIndex() *catalog.Index {
 	p1 := 2400.0
 	p2 := 2600.0
 	p3 := 1800.0
 	p4 := 250.0
-	return &Index{
+	return &catalog.Index{
 		ClientMap:  map[string]int{"cli_1": 0},
 		ProductMap: map[string]int{"P_SAMS": 0, "P_LG": 1, "P_SOFA": 2, "P_CAFET": 3},
 		ClientEmb:  []float32{1, 0},
@@ -22,7 +24,7 @@ func newTestMerchIndex() *Index {
 		ProductPop: []float32{0.6, 0.7, 0.5, 0.4},
 		ClientIDs:  []string{"cli_1"},
 		ProductIDs: []string{"P_SAMS", "P_LG", "P_SOFA", "P_CAFET"},
-		Meta: map[string]ProductMeta{
+		Meta: map[string]catalog.ProductMeta{
 			"P_SAMS":  {Name: "Smart TV Samsung 50 Crystal 4K", Category: "tv", Price: &p1},
 			"P_LG":    {Name: "Smart TV LG 55 4K", Category: "tv", Price: &p2},
 			"P_SOFA":  {Name: "Sofa 3 Lugares Retratil", Category: "moveis", Price: &p3},
@@ -149,7 +151,7 @@ func TestMerchandisingCompileAndConflicts(t *testing.T) {
 func TestMerchandisingAdminHandlersAndPreview(t *testing.T) {
 	idx := newTestMerchIndex()
 	srv := &Server{
-		idx:        idx,
+		indexStore: catalog.NewIndexStore(idx),
 		adminToken: "secret-admin",
 		merch:      NewMerchandisingEngine(idx),
 	}

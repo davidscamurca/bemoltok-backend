@@ -4,136 +4,11 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/bemol/bmltok-api/internal/auth"
+	"github.com/bemol/bmltok-api/internal/catalog"
 )
-
-func TestResolveAvailabilityBatchAndCache(t *testing.T) {
-	var hits int32
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		atomic.AddInt32(&hits, 1)
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode([]map[string]interface{}{
-			{
-				"productId":        "1001",
-				"productName":      "Smart TV Samsung 50",
-				"productReference": "REF_INSTOCK",
-				"brand":            "Samsung",
-				"link":             "https://www.bemol.com.br/smart-tv-samsung-50/p",
-				"items": []map[string]interface{}{
-					{
-						"itemId": "SKU1",
-						"images": []map[string]interface{}{
-							{"imageUrl": "https://bemol.vteximg.com.br/tv.jpg"},
-						},
-						"sellers": []map[string]interface{}{
-							{
-								"commertialOffer": map[string]interface{}{
-									"IsAvailable":       true,
-									"AvailableQuantity": 5,
-									"Price":             2399.90,
-									"ListPrice":         2799.90,
-								},
-							},
-						},
-					},
-				},
-			},
-			{
-				"productId":        "1002",
-				"productName":      "Cafeteira Esgotada",
-				"productReference": "REF_OUT_QTY",
-				"brand":            "Mondial",
-				"link":             "https://www.bemol.com.br/cafeteira/p",
-				"items": []map[string]interface{}{
-					{
-						"itemId": "SKU2",
-						"sellers": []map[string]interface{}{
-							{
-								"commertialOffer": map[string]interface{}{
-									"IsAvailable":       true,
-									"AvailableQuantity": 0,
-									"Price":             199.90,
-								},
-							},
-						},
-					},
-				},
-			},
-			{
-				"productId":        "1003",
-				"productName":      "Produto Indisponivel",
-				"productReference": "REF_UNAVAIL",
-				"brand":            "LG",
-				"link":             "https://www.bemol.com.br/lg/p",
-				"items": []map[string]interface{}{
-					{
-						"itemId": "SKU3",
-						"sellers": []map[string]interface{}{
-							{
-								"commertialOffer": map[string]interface{}{
-									"IsAvailable":       false,
-									"AvailableQuantity": 10,
-									"Price":             500.00,
-								},
-							},
-						},
-					},
-				},
-			},
-		})
-	}))
-	defer ts.Close()
-
-	vc := &vtexCatalog{
-		host:       ts.URL,
-		appKey:     "k",
-		token:      "t",
-		client:     ts.Client(),
-		imageCache: make(map[string]string),
-		availCache: make(map[string]skuAvailability),
-		availTTL:   200 * time.Millisecond,
-		missTTL:    200 * time.Millisecond,
-	}
-
-	res := vc.resolveAvailabilityBatch([]string{"REF_INSTOCK", "REF_OUT_QTY", "REF_UNAVAIL"})
-	if !res["REF_INSTOCK"].InStock {
-		t.Fatalf("expected REF_INSTOCK to be InStock")
-	}
-	if res["REF_INSTOCK"].Price != 2399.90 || res["REF_INSTOCK"].Brand != "Samsung" {
-		t.Fatalf("unexpected metadata for REF_INSTOCK: %+v", res["REF_INSTOCK"])
-	}
-	if res["REF_INSTOCK"].ImageURL != "https://bemol.vteximg.com.br/tv.jpg" {
-		t.Fatalf("unexpected image for REF_INSTOCK: %s", res["REF_INSTOCK"].ImageURL)
-	}
-	if res["REF_OUT_QTY"].InStock {
-		t.Fatalf("expected REF_OUT_QTY (AvailableQuantity=0) to be out of stock")
-	}
-	if res["REF_UNAVAIL"].InStock {
-		t.Fatalf("expected REF_UNAVAIL (IsAvailable=false) to be out of stock")
-	}
-
-	hitsAfterFirst := atomic.LoadInt32(&hits)
-	if hitsAfterFirst != 1 {
-		t.Fatalf("expected 1 VTEX HTTP call (all 3 found in first fq=alternateIds_RefId call), got %d", hitsAfterFirst)
-	}
-
-	// Cache hit within TTL: should not trigger any new HTTP call.
-	_ = vc.resolveAvailabilityBatch([]string{"REF_INSTOCK", "REF_OUT_QTY"})
-	if atomic.LoadInt32(&hits) != hitsAfterFirst {
-		t.Fatalf("expected cache hit with no extra HTTP call, got %d calls", atomic.LoadInt32(&hits))
-	}
-
-	// Wait for TTL expiry and verify fresh fetch occurs.
-	time.Sleep(250 * time.Millisecond)
-	_ = vc.resolveAvailabilityBatch([]string{"REF_INSTOCK"})
-	if atomic.LoadInt32(&hits) <= hitsAfterFirst {
-		t.Fatalf("expected fresh HTTP call after TTL expiry")
-	}
-}
 
 func TestHandleFeedFiltersOutOfStockProducts(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -172,7 +47,7 @@ func TestHandleFeedFiltersOutOfStockProducts(t *testing.T) {
 
 	price := 100.0
 	srv := &Server{
-		idx: &Index{
+		indexStore: catalog.NewIndexStore(&catalog.Index{
 			ClientMap:  map[string]int{"cli_1": 0},
 			ProductMap: map[string]int{"P_OOS": 0, "P_OK": 1},
 			ClientEmb:  []float32{1, 0},
@@ -180,24 +55,15 @@ func TestHandleFeedFiltersOutOfStockProducts(t *testing.T) {
 			ProductPop: []float32{0.9, 0.5},
 			ClientIDs:  []string{"cli_1"},
 			ProductIDs: []string{"P_OOS", "P_OK"},
-			Meta: map[string]ProductMeta{
+			Meta: map[string]catalog.ProductMeta{
 				"P_OOS": {Name: "Produto Sem Estoque", Category: "cat1", Price: &price},
 				"P_OK":  {Name: "Produto Em Estoque", Category: "cat1", Price: &price},
 			},
 			Dims:  2,
 			Alpha: 0.7,
-		},
+		}),
 		clientIDCache: map[string]string{"uid_1": "cli_1"},
-		vtex: &vtexCatalog{
-			host:       ts.URL,
-			appKey:     "k",
-			token:      "t",
-			client:     ts.Client(),
-			imageCache: make(map[string]string),
-			availCache: make(map[string]skuAvailability),
-			availTTL:   15 * time.Minute,
-			missTTL:    5 * time.Minute,
-		},
+		vtex: catalog.NewVTEXClient(ts.URL, "k", "t", ts.Client()),
 		filterVtexStock: true,
 	}
 

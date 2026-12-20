@@ -5,80 +5,14 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"testing"
 
 	"github.com/bemol/bmltok-api/internal/auth"
+	"github.com/bemol/bmltok-api/internal/catalog"
 )
 
 func almostEqual(a, b, tol float64) bool {
 	return math.Abs(a-b) <= tol
-}
-
-func TestLoadIndexNewAndLegacyFormats(t *testing.T) {
-	t.Run("new format", func(t *testing.T) {
-		dir := t.TempDir()
-		writeTestArtifacts(t, dir, false)
-
-		idx, err := loadIndex(dir)
-		if err != nil {
-			t.Fatalf("loadIndex new: %v", err)
-		}
-		if idx.Dims != 4 || len(idx.ClientIDs) != 2 || len(idx.ProductIDs) != 3 {
-			t.Fatalf("unexpected dimensions: dims=%d clients=%d products=%d", idx.Dims, len(idx.ClientIDs), len(idx.ProductIDs))
-		}
-		if !almostEqual(float64(idx.Alpha), 0.7, 1e-6) {
-			t.Fatalf("alpha=%v, want 0.7", idx.Alpha)
-		}
-		if idx.Meta["P1"].Category != "126" || idx.Meta["P1"].Price == nil || *idx.Meta["P1"].Price != 100.0 {
-			t.Fatalf("unexpected P1 meta: %+v", idx.Meta["P1"])
-		}
-		if !almostEqual(float64(idx.ProductPop[2]), 0.9, 1e-6) {
-			t.Fatalf("pop[2]=%v, want 0.9", idx.ProductPop[2])
-		}
-	})
-
-	t.Run("legacy format", func(t *testing.T) {
-		dir := t.TempDir()
-		writeTestArtifacts(t, dir, true)
-
-		idx, err := loadIndex(dir)
-		if err != nil {
-			t.Fatalf("loadIndex legacy: %v", err)
-		}
-		if idx.ClientIDs[0] != "101" || idx.ClientIDs[1] != "102" {
-			t.Fatalf("legacy clientIDs=%v, want [101 102]", idx.ClientIDs)
-		}
-		if idx.Meta["P1"].Name != "Produto Um" || idx.Meta["P1"].Category != "" {
-			t.Fatalf("unexpected legacy P1 meta: %+v", idx.Meta["P1"])
-		}
-		if !almostEqual(float64(idx.Alpha), 0.7, 1e-6) {
-			t.Fatalf("alpha fallback=%v, want 0.7", idx.Alpha)
-		}
-		for i, p := range idx.ProductPop {
-			if p != 0 {
-				t.Fatalf("expected zero popularity when file missing, got pop[%d]=%v", i, p)
-			}
-		}
-	})
-
-	t.Run("missing meta.json", func(t *testing.T) {
-		if _, err := loadIndex(t.TempDir()); err == nil {
-			t.Fatal("expected error when meta.json is missing")
-		}
-	})
-
-	t.Run("mismatched embeddings byte length", func(t *testing.T) {
-		dir := t.TempDir()
-		writeTestArtifacts(t, dir, false)
-		if err := os.WriteFile(filepath.Join(dir, "product_embeddings.bin"), []byte{1, 2, 3}, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := loadIndex(dir); err == nil {
-			t.Fatal("expected error for mismatched embedding size")
-		}
-	})
 }
 
 func TestBuildUCBScoresCharacterization(t *testing.T) {
@@ -146,7 +80,7 @@ func TestRecommendAndSimilarGoldenOutputs(t *testing.T) {
 		"P1": {Impressions: 60, PositiveSignals: 20},
 		"P2": {Impressions: 50, PositiveSignals: 10},
 	}
-	srv.ucbScores = buildUCBScores(srv.idx.ProductIDs, srv.productStats, 110, 0.5, 50)
+	srv.ucbScores = buildUCBScores(srv.getIndex().ProductIDs, srv.productStats, 110, 0.5, 50)
 	recsUCB, err := srv.Recommend("C1", 3)
 	if err != nil {
 		t.Fatalf("Recommend with UCB: %v", err)
@@ -262,14 +196,7 @@ func TestRecommendAndSimilarHTTPHandlers(t *testing.T) {
 	}))
 	defer vtexSrv.Close()
 
-	srv.vtex = &vtexCatalog{
-		host:       vtexSrv.URL,
-		appKey:     "k",
-		token:      "t",
-		client:     vtexSrv.Client(),
-		imageCache: make(map[string]string),
-		availCache: make(map[string]skuAvailability),
-	}
+	srv.vtex = catalog.NewVTEXClient(vtexSrv.URL, "k", "t", vtexSrv.Client())
 	req = httptest.NewRequest(http.MethodGet, "/similar/P1?k=2", nil)
 	rec = httptest.NewRecorder()
 	srv.handleSimilar(rec, req)

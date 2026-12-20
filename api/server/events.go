@@ -10,6 +10,8 @@ import (
 	"google.golang.org/api/iterator"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
+	"github.com/bemol/bmltok-api/internal/catalog"
 )
 
 // Firestore collections (Phase 3).
@@ -196,9 +198,10 @@ func (srv *Server) topTrends(ctx context.Context, k int) ([]TrendItem, error) {
 		OrderBy("positive_signals", firestore.Desc).Limit(k).Documents(ctx)
 	defer iter.Stop()
 
-	srv.idxMu.RLock()
-	meta := srv.idx.Meta
-	srv.idxMu.RUnlock()
+	var meta map[string]catalog.ProductMeta
+	if idx := srv.getIndex(); idx != nil {
+		meta = idx.Meta
+	}
 
 	var items []TrendItem
 	for {

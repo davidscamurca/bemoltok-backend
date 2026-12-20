@@ -17,6 +17,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/bemol/bmltok-api/internal/auth"
+	"github.com/bemol/bmltok-api/internal/catalog"
 )
 
 const (
@@ -119,7 +120,7 @@ type MerchandisingEngine struct {
 	nProducts     int
 	productIDs    []string
 	productMap    map[string]int
-	meta          map[string]ProductMeta
+	meta          map[string]catalog.ProductMeta
 	tokenIndex    map[string][]int
 	categoryIndex map[string][]int
 
@@ -131,7 +132,7 @@ type MerchandisingEngine struct {
 	quotaRules    []compiledQuotaRule
 }
 
-func NewMerchandisingEngine(idx *Index) *MerchandisingEngine {
+func NewMerchandisingEngine(idx *catalog.Index) *MerchandisingEngine {
 	e := &MerchandisingEngine{
 		tokenIndex:    make(map[string][]int),
 		categoryIndex: make(map[string][]int),
@@ -143,7 +144,7 @@ func NewMerchandisingEngine(idx *Index) *MerchandisingEngine {
 	return e
 }
 
-func (e *MerchandisingEngine) BuildIndexes(idx *Index) {
+func (e *MerchandisingEngine) BuildIndexes(idx *catalog.Index) {
 	if idx == nil {
 		return
 	}
@@ -153,7 +154,7 @@ func (e *MerchandisingEngine) BuildIndexes(idx *Index) {
 
 	for i, pid := range idx.ProductIDs {
 		pm := idx.Meta[pid]
-		for _, tok := range tokenizeProduct(pm.Name, "") {
+		for _, tok := range catalog.TokenizeProduct(pm.Name, "") {
 			tokIdx[tok] = append(tokIdx[tok], i)
 		}
 		if cat := strings.ToLower(strings.TrimSpace(pm.Category)); cat != "" {
@@ -184,7 +185,7 @@ func (e *MerchandisingEngine) matchRuleIndicesLocked(r MerchandisingRule) []int 
 	if len(r.Target.Tokens) > 0 {
 		s := make(map[int]struct{})
 		for _, rawTok := range r.Target.Tokens {
-			for _, tok := range tokenizeProduct(rawTok, "") {
+			for _, tok := range catalog.TokenizeProduct(rawTok, "") {
 				for _, idx := range e.tokenIndex[tok] {
 					s[idx] = struct{}{}
 				}
@@ -670,9 +671,7 @@ func (srv *Server) handleAdminMerchandisingPreview(w http.ResponseWriter, r *htt
 		req.K = 10
 	}
 
-	srv.idxMu.RLock()
-	idx := srv.idx
-	srv.idxMu.RUnlock()
+	idx := srv.getIndex()
 	if idx == nil {
 		writeJSON(w, 503, map[string]string{"error": "index not loaded"})
 		return
@@ -768,7 +767,7 @@ func (srv *Server) handleAdminMerchandisingPreview(w http.ResponseWriter, r *htt
 		items = append(items, merchPreviewItem{
 			ProductID:     rec.ProductID,
 			Name:          rec.Name,
-			Category:      categoryDisplayName(rec.Category),
+			Category:      catalog.CategoryDisplayName(rec.Category),
 			RankBaseline:  rBase,
 			RankWithRule:  rNew,
 			RankDelta:     delta,
@@ -783,7 +782,7 @@ func (srv *Server) handleAdminMerchandisingPreview(w http.ResponseWriter, r *htt
 	baselineTop := make([]Recommendation, 0, req.K)
 	for i := 0; i < len(baselineAll) && i < req.K; i++ {
 		r := baselineAll[i].Recommendation
-		r.Category = categoryDisplayName(r.Category)
+		r.Category = catalog.CategoryDisplayName(r.Category)
 		baselineTop = append(baselineTop, r)
 	}
 

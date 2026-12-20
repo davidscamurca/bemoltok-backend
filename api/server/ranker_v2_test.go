@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/bemol/bmltok-api/internal/auth"
+	"github.com/bemol/bmltok-api/internal/catalog"
 )
 
 func TestRecommendV2NumericalScenario(t *testing.T) {
@@ -18,7 +19,7 @@ func TestRecommendV2NumericalScenario(t *testing.T) {
 	pLG := 2600.0
 	pSofa := 2200.0
 
-	idx := &Index{
+	idx := &catalog.Index{
 		ClientMap:  map[string]int{"cli_joao": 0},
 		ProductMap: map[string]int{"P_SAMS": 0, "P_LG": 1, "P_SOFA": 2},
 		ClientEmb:  []float32{1, 0},
@@ -30,7 +31,7 @@ func TestRecommendV2NumericalScenario(t *testing.T) {
 		ProductPop: []float32{0.60, 0.65, 0.70},
 		ClientIDs:  []string{"cli_joao"},
 		ProductIDs: []string{"P_SAMS", "P_LG", "P_SOFA"},
-		Meta: map[string]ProductMeta{
+		Meta: map[string]catalog.ProductMeta{
 			"P_SAMS": {Name: "Smart TV Samsung 50 4K", Category: "tv", Price: &pSams},
 			"P_LG":   {Name: "Smart TV LG 55 4K", Category: "tv", Price: &pLG},
 			"P_SOFA": {Name: "Sofa 3 Lugares Retratil", Category: "moveis", Price: &pSofa},
@@ -73,7 +74,7 @@ func TestRecommendV2NumericalScenario(t *testing.T) {
 	}, now)
 
 	srv := &Server{
-		idx:      idx,
+		indexStore: catalog.NewIndexStore(idx),
 		profiles: profiles,
 		merch:    merch,
 	}
@@ -98,7 +99,7 @@ func TestRecommendV2NumericalScenario(t *testing.T) {
 func TestRecommendV2ColdStartAndOnboarding(t *testing.T) {
 	p1 := 200.0
 	p2 := 1500.0
-	idx := &Index{
+	idx := &catalog.Index{
 		ClientMap:  map[string]int{"cli_old": 0},
 		ProductMap: map[string]int{"P1": 0, "P2": 1},
 		ClientEmb:  []float32{1, 0},
@@ -106,7 +107,7 @@ func TestRecommendV2ColdStartAndOnboarding(t *testing.T) {
 		ProductPop: []float32{0.3, 0.8},
 		ClientIDs:  []string{"cli_old"},
 		ProductIDs: []string{"P1", "P2"},
-		Meta: map[string]ProductMeta{
+		Meta: map[string]catalog.ProductMeta{
 			"P1": {Name: "Fone Bluetooth", Category: "audio", Price: &p1},
 			"P2": {Name: "Smartphone X", Category: "smartphones", Price: &p2},
 		},
@@ -115,7 +116,7 @@ func TestRecommendV2ColdStartAndOnboarding(t *testing.T) {
 	}
 
 	srv := &Server{
-		idx:      idx,
+		indexStore: catalog.NewIndexStore(idx),
 		profiles: NewUserProfileStore(nil, 100),
 		merch:    NewMerchandisingEngine(idx),
 	}
@@ -182,10 +183,10 @@ func TestRecommendV2ColdStartAndOnboarding(t *testing.T) {
 
 func TestAssembleWindowV2AntiMonotonyAndQuota(t *testing.T) {
 	p := 100.0
-	idx := &Index{
+	idx := &catalog.Index{
 		ProductMap: map[string]int{"A1": 0, "A2": 1, "A3": 2, "A4": 3, "B1": 4},
 		ProductIDs: []string{"A1", "A2", "A3", "A4", "B1"},
-		Meta: map[string]ProductMeta{
+		Meta: map[string]catalog.ProductMeta{
 			"A1": {Name: "Item A1", Category: "catA", Price: &p},
 			"A2": {Name: "Item A2", Category: "catA", Price: &p},
 			"A3": {Name: "Item A3", Category: "catA", Price: &p},
@@ -232,13 +233,13 @@ func TestAssembleWindowV2AntiMonotonyAndQuota(t *testing.T) {
 
 func TestHandleFeedV2MicroWindowAndExclude(t *testing.T) {
 	p := 199.90
-	idx := &Index{
+	idx := &catalog.Index{
 		ClientMap:  map[string]int{},
 		ProductMap: map[string]int{"P1": 0, "P2": 1, "P3": 2},
 		ProductEmb: []float32{1, 0, 0.8, 0, 0.5, 0},
 		ProductPop: []float32{0.9, 0.7, 0.5},
 		ProductIDs: []string{"P1", "P2", "P3"},
-		Meta: map[string]ProductMeta{
+		Meta: map[string]catalog.ProductMeta{
 			"P1": {Name: "Prod 1", Category: "c1", Price: &p},
 			"P2": {Name: "Prod 2", Category: "c2", Price: &p},
 			"P3": {Name: "Prod 3", Category: "c3", Price: &p},
@@ -248,7 +249,7 @@ func TestHandleFeedV2MicroWindowAndExclude(t *testing.T) {
 	}
 
 	srv := &Server{
-		idx:           idx,
+		indexStore:   catalog.NewIndexStore(idx),
 		clientIDCache: map[string]string{"uid_cold": ""}, // no ID_CLIENTE
 		profiles:      NewUserProfileStore(nil, 100),
 		merch:         NewMerchandisingEngine(idx),

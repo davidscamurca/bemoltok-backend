@@ -8,38 +8,6 @@ import (
 	"time"
 )
 
-func TestTokenizeProduct(t *testing.T) {
-	tokens := tokenizeProduct("Smart TV LED 50\" Samsung Crystal 4K para Sala", "Samsung")
-	want := map[string]bool{
-		"smart": true, "tv": true, "led": true, "50": true,
-		"samsung": true, "crystal": true, "4k": true, "sala": true,
-	}
-	if len(tokens) != len(want) {
-		t.Fatalf("expected %d tokens, got %d: %v", len(want), len(tokens), tokens)
-	}
-	for _, tok := range tokens {
-		if !want[tok] {
-			t.Fatalf("unexpected token %q in %v", tok, tokens)
-		}
-	}
-	// Accents stripped and stopwords excluded
-	acc := tokenizeProduct("Fogão Elétrico de Inox sem Tampa", "")
-	for _, tok := range acc {
-		if tok == "de" || tok == "sem" {
-			t.Fatalf("stopword %q should be excluded", tok)
-		}
-	}
-	foundFogao := false
-	for _, tok := range acc {
-		if tok == "fogao" {
-			foundFogao = true
-		}
-	}
-	if !foundFogao {
-		t.Fatalf("expected stripped 'fogao', got %v", acc)
-	}
-}
-
 func TestUserProfileApplyEventAndScoring(t *testing.T) {
 	store := NewUserProfileStore(nil, 100)
 	ctx := context.Background()

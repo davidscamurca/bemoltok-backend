@@ -1,4 +1,4 @@
-package main
+package catalog
 
 import (
 	"bytes"
@@ -9,19 +9,12 @@ import (
 )
 
 func TestCatalogProductsBatchValidation(t *testing.T) {
-	srv := &Server{
-		vtex: &vtexCatalog{
-			host:   "example.com",
-			appKey: "key",
-			token:  "token",
-			client: http.DefaultClient,
-		},
-	}
+	h := NewHandler(NewVTEXClient("example.com", "key", "token", http.DefaultClient))
 
 	// 1. Method Not Allowed
 	req := httptest.NewRequest(http.MethodGet, "/catalog/products/batch", nil)
 	rr := httptest.NewRecorder()
-	srv.handleCatalogProductsBatch(rr, req)
+	h.HandleProductsBatch(rr, req)
 	if rr.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("expected 405, got %d", rr.Code)
 	}
@@ -30,7 +23,7 @@ func TestCatalogProductsBatchValidation(t *testing.T) {
 	payload, _ := json.Marshal(map[string]interface{}{"ref_ids": []string{}})
 	req = httptest.NewRequest(http.MethodPost, "/catalog/products/batch", bytes.NewReader(payload))
 	rr = httptest.NewRecorder()
-	srv.handleCatalogProductsBatch(rr, req)
+	h.HandleProductsBatch(rr, req)
 	if rr.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d", rr.Code)
 	}
@@ -48,7 +41,7 @@ func TestCatalogProductsBatchValidation(t *testing.T) {
 	payload, _ = json.Marshal(map[string]interface{}{"ref_ids": tooMany})
 	req = httptest.NewRequest(http.MethodPost, "/catalog/products/batch", bytes.NewReader(payload))
 	rr = httptest.NewRecorder()
-	srv.handleCatalogProductsBatch(rr, req)
+	h.HandleProductsBatch(rr, req)
 	if rr.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for >30 ids, got %d", rr.Code)
 	}

@@ -677,7 +677,7 @@ func (srv *Server) handleAdminDiagnosticsIntegrations(w http.ResponseWriter, r *
 		"filter_stock": srv.filterVtexStock,
 	}
 	if srv.vtex != nil {
-		vtexStatus["host"] = srv.vtex.host
+		vtexStatus["host"] = srv.vtex.Host()
 	}
 
 	cachedProfiles := 0
@@ -695,11 +695,9 @@ func (srv *Server) handleAdminDiagnosticsIntegrations(w http.ResponseWriter, r *
 		}
 	}
 	totalProducts := 0
-	srv.idxMu.RLock()
-	if srv.idx != nil {
-		totalProducts = len(srv.idx.ProductIDs)
+	if idx := srv.getIndex(); idx != nil {
+		totalProducts = len(idx.ProductIDs)
 	}
-	srv.idxMu.RUnlock()
 
 	statsAge := "never"
 	srv.statsMu.RLock()

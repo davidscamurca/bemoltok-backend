@@ -322,8 +322,8 @@ func (srv *Server) SetActiveRecommenderConfig(cfg RecommenderConfig) {
 // initRecommenderConfig initializes in-memory config from Firestore, creating baseline if absent.
 func (srv *Server) initRecommenderConfig(ctx context.Context) {
 	fallbackAlpha := float32(0.7)
-	if srv.idx != nil && srv.idx.Alpha > 0 && srv.idx.Alpha <= 1 {
-		fallbackAlpha = srv.idx.Alpha
+	if idx := srv.getIndex(); idx != nil && idx.Alpha > 0 && idx.Alpha <= 1 {
+		fallbackAlpha = idx.Alpha
 	}
 	defaultCfg := DefaultRecommenderConfig(fallbackAlpha)
 	srv.SetActiveRecommenderConfig(defaultCfg)

@@ -65,9 +65,11 @@ func (srv *Server) tryAutoLink(ctx context.Context, uid, email string) (*UserPro
 	}
 
 	// Mirror the POST /me/client-id guard: never link an id the index can't serve.
-	srv.idxMu.RLock()
-	_, inIndex := srv.idx.ClientMap[id]
-	srv.idxMu.RUnlock()
+	idx := srv.getIndex()
+	if idx == nil {
+		return nil, false
+	}
+	_, inIndex := idx.ClientMap[id]
 	if !inIndex {
 		log.Printf("auto-link skipped: directory id %q not in recommendation index", id)
 		return nil, false

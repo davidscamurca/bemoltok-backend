@@ -13,81 +13,8 @@ import (
 	"google.golang.org/api/iterator"
 
 	"github.com/bemol/bmltok-api/internal/auth"
+	"github.com/bemol/bmltok-api/internal/catalog"
 )
-
-// bemolCategoryNames maps Bemol numeric department codes (stored in product_meta.json)
-// to human-readable labels displayed in onboarding and diagnostics.
-var bemolCategoryNames = map[string]string{
-	"126": "Celulares & Telefonia",
-	"130": "TVs & Vídeo",
-	"117": "Geladeiras & Linha Branca",
-	"111": "Eletroportáteis",
-	"114": "Informática & Notebooks",
-	"131": "Games & Gamer",
-	"102": "Áudio & Som",
-	"120": "Móveis",
-	"109": "Colchões",
-	"107": "Cama, Mesa & Banho",
-	"127": "Cozinha & Utilidades",
-	"110": "Beleza & Cuidados Pessoais",
-	"106": "Calçados & Tênis",
-	"128": "Moda & Vestuário",
-	"125": "Relógios & Acessórios",
-	"129": "Bolsas & Mochilas",
-	"105": "Brinquedos",
-	"101": "Bebês & Infantil",
-	"113": "Ferramentas & Jardim",
-	"133": "Pet Shop",
-	"134": "Mercado & Alimentos",
-	"104": "Bicicletas & Esporte",
-	"116": "Lazer & Camping",
-	"135": "Casa & Construção",
-	"119": "Automotivo & Moto",
-	"136": "Mobilidade Elétrica",
-	"108": "Câmeras & Fotografia",
-	"115": "Instrumentos Musicais",
-	"122": "Livros",
-	"123": "Decoração & Foto",
-	"139": "Moda & Óculos",
-	"121": "Música & DVDs",
-}
-
-// onboardingCategoryOrder defines the curated retail categories offered during
-// first-login onboarding, excluding internal services/shipping/discontinued codes.
-var onboardingCategoryOrder = []string{
-	"126", // Celulares & Telefonia
-	"130", // TVs & Vídeo
-	"117", // Geladeiras & Linha Branca
-	"111", // Eletroportáteis
-	"114", // Informática & Notebooks
-	"131", // Games & Gamer
-	"102", // Áudio & Som
-	"120", // Móveis
-	"109", // Colchões
-	"107", // Cama, Mesa & Banho
-	"127", // Cozinha & Utilidades
-	"110", // Beleza & Cuidados Pessoais
-	"106", // Calçados & Tênis
-	"128", // Moda & Vestuário
-	"125", // Relógios & Acessórios
-	"129", // Bolsas & Mochilas
-	"105", // Brinquedos
-	"101", // Bebês & Infantil
-	"113", // Ferramentas & Jardim
-	"133", // Pet Shop
-	"134", // Mercado & Alimentos
-	"104", // Bicicletas & Esporte
-	"135", // Casa & Construção
-	"119", // Automotivo & Moto
-}
-
-func categoryDisplayName(code string) string {
-	key := strings.ToLower(strings.TrimSpace(code))
-	if label, ok := bemolCategoryNames[key]; ok {
-		return label
-	}
-	return strings.TrimSpace(code)
-}
 
 // ── Profile Edit & Avatar Upload ──────────────────────────────────────────────
 
@@ -344,9 +271,7 @@ func (srv *Server) handleAdminPilotMetrics(w http.ResponseWriter, r *http.Reques
 		resp.SkipRate = float64(resp.Skips) / float64(denom)
 	}
 
-	srv.idxMu.RLock()
-	idx := srv.idx
-	srv.idxMu.RUnlock()
+	idx := srv.getIndex()
 
 	tops := make([]pilotTopProduct, 0, len(perProd))
 	for pid, pa := range perProd {
@@ -360,7 +285,7 @@ func (srv *Server) handleAdminPilotMetrics(w http.ResponseWriter, r *http.Reques
 				if meta.Name != "" {
 					name = meta.Name
 				}
-				catLabel = categoryDisplayName(meta.Category)
+				catLabel = catalog.CategoryDisplayName(meta.Category)
 			}
 		}
 		ctr := 0.0

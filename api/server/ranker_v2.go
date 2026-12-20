@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"github.com/bemol/bmltok-api/internal/catalog"
 )
 
 type RankOptions struct {
@@ -51,7 +52,7 @@ func dotProductSIMD(a, b []float32) float32 {
 type candScoredV2 struct {
 	idx         int
 	score       float64
-	avail       *skuAvailability
+	avail       *catalog.SKUAvailability
 	merchRuleID string
 }
 
@@ -77,9 +78,7 @@ func (srv *Server) recommendV2Internal(
 		now = time.Now().UTC()
 	}
 
-	srv.idxMu.RLock()
-	idx := srv.idx
-	srv.idxMu.RUnlock()
+	idx := srv.getIndex()
 	if idx == nil || len(idx.ProductIDs) == 0 {
 		return nil, nil
 	}
@@ -221,10 +220,10 @@ func (srv *Server) recommendV2Internal(
 
 					// Block 2: Attribute affinity (category, tokens, price)
 					pm := idx.Meta[pid]
-					effCat := effectiveProductCategory(pm.Category, pm.Name)
+					effCat := catalog.EffectiveProductCategory(pm.Category, pm.Name)
 					var aff float64
 					catAff := prof.CategoryAffinity(effCat, now, cfg.HalfLifeHours)
-					tokens := tokenizeProduct(pm.Name, "")
+					tokens := catalog.TokenizeProduct(pm.Name, "")
 					tokAff := prof.TokenAffinity(tokens, now, cfg.HalfLifeHours)
 
 					wCat := float64(cfg.AffCatWeight)
@@ -303,20 +302,20 @@ func (srv *Server) recommendV2Internal(
 		}
 
 		// Post-processing: VTEX Stock Filter
-		var availMap map[string]skuAvailability
+		var availMap map[string]catalog.SKUAvailability
 		if srv.vtex != nil && srv.filterVtexStock {
 			refIDs := make([]string, len(top))
 			for i, s := range top {
 				refIDs[i] = idx.ProductIDs[s.idx]
 			}
-			availMap = srv.vtex.resolveAvailabilityBatch(refIDs)
+			availMap = srv.vtex.ResolveAvailabilityBatch(refIDs)
 		}
 
 		for _, s := range top {
 			pid := idx.ProductIDs[s.idx]
 			// Mark every evaluated SKU so subsequent refill passes always pull fresh candidates.
 			skipSet[pid] = struct{}{}
-			var availPtr *skuAvailability
+			var availPtr *catalog.SKUAvailability
 			if availMap != nil {
 				avail, ok := availMap[pid]
 				if !ok || !avail.InStock || avail.Price <= 0 || avail.ImageURL == "" {
@@ -337,7 +336,7 @@ func (srv *Server) recommendV2Internal(
 }
 
 func assembleWindowV2(
-	idx *Index,
+	idx *catalog.Index,
 	statsSnap map[string]ProductStats,
 	candidates []candScoredV2,
 	quotaRules []compiledQuotaRule,
@@ -522,9 +521,7 @@ func assembleWindowV2(
 }
 
 func (srv *Server) computeCategoryCentroid(categories []string) []float32 {
-	srv.idxMu.RLock()
-	idx := srv.idx
-	srv.idxMu.RUnlock()
+	idx := srv.getIndex()
 	if idx == nil || idx.Dims <= 0 || len(categories) == 0 {
 		return nil
 	}

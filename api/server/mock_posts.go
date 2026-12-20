@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"cloud.google.com/go/firestore"
+	"github.com/bemol/bmltok-api/internal/catalog"
 )
 
 const (
@@ -214,7 +215,7 @@ func (srv *Server) seedMockPosts(ctx context.Context, fs *firestore.Client, targ
 		return 0, fmt.Errorf("nenhum produto encontrado no índice do recomendador")
 	}
 
-	availMap := srv.vtex.resolveAvailabilityBatch(candidates)
+	availMap := srv.vtex.ResolveAvailabilityBatch(candidates)
 	usedCat := make(map[string]int)
 	type pickedProduct struct {
 		productID string
@@ -250,14 +251,12 @@ func (srv *Server) seedMockPosts(ctx context.Context, fs *firestore.Client, targ
 			}
 			name := ""
 			cat := ""
-			srv.idxMu.RLock()
-			if srv.idx != nil {
-				if meta, ok := srv.idx.Meta[id]; ok {
+			if idx := srv.getIndex(); idx != nil {
+				if meta, ok := idx.Meta[id]; ok {
 					name = meta.Name
-					cat = effectiveProductCategory(meta.Category, meta.Name)
+					cat = catalog.EffectiveProductCategory(meta.Category, meta.Name)
 				}
 			}
-			srv.idxMu.RUnlock()
 			if cat != "" && usedCat[cat] >= maxPerCat {
 				continue
 			}
@@ -305,20 +304,19 @@ func (srv *Server) seedMockPosts(ctx context.Context, fs *firestore.Client, targ
 }
 
 func (srv *Server) selectPopularCandidateIDs(limit int) []string {
-	srv.idxMu.RLock()
-	defer srv.idxMu.RUnlock()
-	if srv.idx == nil || len(srv.idx.ProductIDs) == 0 {
+	idx := srv.getIndex()
+	if idx == nil || len(idx.ProductIDs) == 0 {
 		return nil
 	}
 	type scored struct {
 		id  string
 		pop float32
 	}
-	items := make([]scored, 0, len(srv.idx.ProductIDs))
-	for i, id := range srv.idx.ProductIDs {
+	items := make([]scored, 0, len(idx.ProductIDs))
+	for i, id := range idx.ProductIDs {
 		var pop float32
-		if i < len(srv.idx.ProductPop) {
-			pop = srv.idx.ProductPop[i]
+		if i < len(idx.ProductPop) {
+			pop = idx.ProductPop[i]
 		}
 		items = append(items, scored{id: id, pop: pop})
 	}

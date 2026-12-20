@@ -1,4 +1,4 @@
-package main
+package catalog
 
 import (
 	"encoding/json"
@@ -15,16 +15,7 @@ import (
 	"github.com/bemol/bmltok-api/internal/httpx"
 )
 
-// vtexCatalog proxies Bemol's VTEX Catalog API so AppKey/AppToken never ship
-// in the mobile binary. The Flutter app calls these Bearer-protected routes
-// and the BFF forwards to VTEX with server-side credentials.
-//
-// Env:
-//
-//	VTEX_APP_KEY    — X-VTEX-API-AppKey (required to enable)
-//	VTEX_APP_TOKEN  — X-VTEX-API-AppToken (required to enable)
-//	VTEX_HOST       — default bemol.vtexcommercestable.com.br
-type skuAvailability struct {
+type SKUAvailability struct {
 	InStock   bool
 	Quantity  int
 	Price     float64
@@ -35,7 +26,7 @@ type skuAvailability struct {
 	ExpiresAt time.Time
 }
 
-type vtexCatalog struct {
+type VTEXClient struct {
 	host       string
 	appKey     string
 	token      string
@@ -43,25 +34,51 @@ type vtexCatalog struct {
 	imageMu    sync.RWMutex
 	imageCache map[string]string
 	availMu    sync.RWMutex
-	availCache map[string]skuAvailability
+	availCache map[string]SKUAvailability
 	availTTL   time.Duration
 	missTTL    time.Duration
 }
 
-func newVtexCatalog() *vtexCatalog {
+// NewVTEXClient constructs a VTEXClient for tests or explicit wiring.
+func NewVTEXClient(host, appKey, token string, client *http.Client) *VTEXClient {
+	if client == nil {
+		client = &http.Client{Timeout: 12 * time.Second}
+	}
+	return &VTEXClient{
+		host:       host,
+		appKey:     appKey,
+		token:      token,
+		client:     client,
+		imageCache: make(map[string]string),
+		availCache: make(map[string]SKUAvailability),
+		availTTL:   15 * time.Minute,
+		missTTL:    30 * time.Minute,
+	}
+}
+
+// Host returns the configured VTEX upstream host.
+func (v *VTEXClient) Host() string {
+	if v == nil {
+		return ""
+	}
+	return v.host
+}
+
+// NewVTEXClientFromEnv constructs a VTEXClient from VTEX_APP_KEY, VTEX_APP_TOKEN, and VTEX_HOST.
+func NewVTEXClientFromEnv() *VTEXClient {
 	key := strings.TrimSpace(os.Getenv("VTEX_APP_KEY"))
 	tok := strings.TrimSpace(os.Getenv("VTEX_APP_TOKEN"))
 	if key == "" || tok == "" {
 		return nil
 	}
 	host := httpx.EnvOr("VTEX_HOST", "bemol.vtexcommercestable.com.br")
-	return &vtexCatalog{
+	return &VTEXClient{
 		host:       host,
 		appKey:     key,
 		token:      tok,
 		client:     &http.Client{Timeout: 12 * time.Second},
 		imageCache: make(map[string]string),
-		availCache: make(map[string]skuAvailability),
+		availCache: make(map[string]SKUAvailability),
 		availTTL:   15 * time.Minute,
 		missTTL:    30 * time.Minute,
 	}
@@ -69,7 +86,7 @@ func newVtexCatalog() *vtexCatalog {
 
 // skuImageURL resolves the first product image for a refId via VTEX SKU API.
 // Results are cached in-memory for the lifetime of the process.
-func (v *vtexCatalog) skuImageURL(refID string) string {
+func (v *VTEXClient) SKUImageURL(refID string) string {
 	refID = strings.TrimSpace(refID)
 	if refID == "" {
 		return ""
@@ -146,7 +163,7 @@ func normalizeVtexImageURL(raw string) string {
 	return s
 }
 
-func (v *vtexCatalog) fetchGET(path string, query url.Values) ([]byte, int, error) {
+func (v *VTEXClient) fetchGET(path string, query url.Values) ([]byte, int, error) {
 	u := url.URL{
 		Scheme:   "https",
 		Host:     v.host,
@@ -176,7 +193,7 @@ func (v *vtexCatalog) fetchGET(path string, query url.Values) ([]byte, int, erro
 	return body, res.StatusCode, nil
 }
 
-func (v *vtexCatalog) headers() http.Header {
+func (v *VTEXClient) headers() http.Header {
 	h := make(http.Header)
 	h.Set("Accept", "application/json")
 	h.Set("Content-Type", "application/json")
@@ -185,7 +202,7 @@ func (v *vtexCatalog) headers() http.Header {
 	return h
 }
 
-func (v *vtexCatalog) proxyGET(w http.ResponseWriter, path string, query url.Values) {
+func (v *VTEXClient) proxyGET(w http.ResponseWriter, path string, query url.Values) {
 	u := url.URL{
 		Scheme:   "https",
 		Host:     v.host,
@@ -194,7 +211,7 @@ func (v *vtexCatalog) proxyGET(w http.ResponseWriter, path string, query url.Val
 	}
 	req, err := http.NewRequest(http.MethodGet, u.String(), nil)
 	if err != nil {
-		writeJSON(w, 500, map[string]string{"error": "bad upstream request"})
+		httpx.WriteJSON(w, 500, map[string]string{"error": "bad upstream request"})
 		return
 	}
 	req.Header = v.headers()
@@ -202,14 +219,14 @@ func (v *vtexCatalog) proxyGET(w http.ResponseWriter, path string, query url.Val
 	res, err := v.client.Do(req)
 	if err != nil {
 		log.Printf("vtex proxy: %v", err)
-		writeJSON(w, 502, map[string]string{"error": "vtex unreachable"})
+		httpx.WriteJSON(w, 502, map[string]string{"error": "vtex unreachable"})
 		return
 	}
 	defer res.Body.Close()
 
 	body, err := io.ReadAll(io.LimitReader(res.Body, 4<<20)) // 4 MiB
 	if err != nil {
-		writeJSON(w, 502, map[string]string{"error": "vtex read failed"})
+		httpx.WriteJSON(w, 502, map[string]string{"error": "vtex read failed"})
 		return
 	}
 
@@ -225,9 +242,9 @@ func (v *vtexCatalog) proxyGET(w http.ResponseWriter, path string, query url.Val
 
 // resolveSKU encapsulates resolving an SKU by refId/productId,
 // matching the commercial logic used by handleCatalogSKU.
-func (srv *Server) resolveSKU(refID string) ([]byte, int, error) {
+func (v *VTEXClient) ResolveSKU(refID string) ([]byte, int, error) {
 	path := fmt.Sprintf("/api/catalog_system/pvt/sku/stockkeepingunitbyalternateId/%s", url.PathEscape(refID))
-	body, status, err := srv.vtex.fetchGET(path, nil)
+	body, status, err := v.fetchGET(path, nil)
 	if err != nil {
 		return nil, 502, err
 	}
@@ -246,7 +263,7 @@ func (srv *Server) resolveSKU(refID string) ([]byte, int, error) {
 		q.Set("_from", "0")
 		q.Set("_to", "4")
 		q.Set("fq", fq)
-		sbody, sstatus, serr := srv.vtex.fetchGET("/api/catalog_system/pub/products/search/", q)
+		sbody, sstatus, serr := v.fetchGET("/api/catalog_system/pub/products/search/", q)
 		if serr != nil || (sstatus != http.StatusOK && sstatus != http.StatusPartialContent) {
 			continue
 		}
@@ -265,126 +282,6 @@ func (srv *Server) resolveSKU(refID string) ([]byte, int, error) {
 	return body, status, nil
 }
 
-// handleCatalogSKU serves GET /catalog/sku/{refId}
-// → VTEX pvt stockkeepingunitbyalternateId/{refId}
-func (srv *Server) handleCatalogSKU(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		writeJSON(w, 405, map[string]string{"error": "method not allowed"})
-		return
-	}
-	if srv.vtex == nil {
-		writeJSON(w, 503, map[string]string{"error": "catalog not configured"})
-		return
-	}
-	refID := strings.Trim(strings.TrimPrefix(r.URL.Path, "/catalog/sku/"), "/")
-	if refID == "" || strings.Contains(refID, "/") {
-		writeJSON(w, 400, map[string]string{"error": "missing refId"})
-		return
-	}
-	body, status, err := srv.resolveSKU(refID)
-	if err != nil {
-		log.Printf("vtex sku %s: %v", refID, err)
-		writeJSON(w, 502, map[string]string{"error": "vtex unreachable"})
-		return
-	}
-	writeVtexBody(w, status, body)
-}
-
-type catalogBatchRequest struct {
-	RefIDs []string `json:"ref_ids"`
-}
-
-// handleCatalogProductsBatch serves POST /catalog/products/batch
-// Resolves multiple SKUs in parallel with a bounded worker pool.
-func (srv *Server) handleCatalogProductsBatch(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeJSON(w, 405, map[string]string{"error": "method not allowed"})
-		return
-	}
-	if srv.vtex == nil {
-		writeJSON(w, 503, map[string]string{"error": "catalog not configured"})
-		return
-	}
-
-	var req catalogBatchRequest
-	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
-		writeJSON(w, 400, map[string]string{"error": "invalid json payload"})
-		return
-	}
-
-	if len(req.RefIDs) > 30 {
-		writeJSON(w, 400, map[string]string{"error": "max 30 ref_ids allowed"})
-		return
-	}
-
-	if len(req.RefIDs) == 0 {
-		writeJSON(w, http.StatusOK, map[string]interface{}{"products": []interface{}{}})
-		return
-	}
-
-	// Deduplicate IDs preserving order
-	seen := make(map[string]bool)
-	uniqueIDs := make([]string, 0, len(req.RefIDs))
-	for _, id := range req.RefIDs {
-		clean := strings.TrimSpace(id)
-		if clean != "" && !seen[clean] {
-			seen[clean] = true
-			uniqueIDs = append(uniqueIDs, clean)
-		}
-	}
-
-	if len(uniqueIDs) == 0 {
-		writeJSON(w, http.StatusOK, map[string]interface{}{"products": []interface{}{}})
-		return
-	}
-
-	type skuResult struct {
-		idx  int
-		body []byte
-		ok   bool
-	}
-
-	results := make([]json.RawMessage, len(uniqueIDs))
-	resChan := make(chan skuResult, len(uniqueIDs))
-	sem := make(chan struct{}, 6) // worker pool limitado a 6 goroutines simultâneas
-
-	var wg sync.WaitGroup
-	for i, id := range uniqueIDs {
-		wg.Add(1)
-		go func(index int, refID string) {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-
-			body, status, err := srv.resolveSKU(refID)
-			if err == nil && status == http.StatusOK && len(body) > 0 {
-				resChan <- skuResult{idx: index, body: body, ok: true}
-			} else {
-				resChan <- skuResult{idx: index, ok: false}
-			}
-		}(i, id)
-	}
-
-	wg.Wait()
-	close(resChan)
-
-	for res := range resChan {
-		if res.ok {
-			results[res.idx] = res.body
-		}
-	}
-
-	products := make([]json.RawMessage, 0, len(results))
-	for _, prod := range results {
-		if len(prod) > 0 {
-			products = append(products, prod)
-		}
-	}
-
-	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"products": products,
-	})
-}
 
 func writeVtexBody(w http.ResponseWriter, status int, body []byte) {
 	if len(body) == 0 {
@@ -617,34 +514,9 @@ func mergeSKUVisuals(skuBody, synthesized []byte) []byte {
 
 // handleCatalogSearch serves GET /catalog/search?_from=&_to=&O=
 // → VTEX pub products/search (credentials still applied server-side).
-func (srv *Server) handleCatalogSearch(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		writeJSON(w, 405, map[string]string{"error": "method not allowed"})
-		return
-	}
-	if srv.vtex == nil {
-		writeJSON(w, 503, map[string]string{"error": "catalog not configured"})
-		return
-	}
-	q := r.URL.Query()
-	upstream := url.Values{}
-	for key, vals := range q {
-		if len(vals) == 0 || strings.TrimSpace(vals[0]) == "" {
-			continue
-		}
-		v := strings.TrimSpace(vals[0])
-		// Compat: clientes antigos mandavam `alternateIds:123` (400 na VTEX).
-		if key == "fq" && strings.HasPrefix(v, "alternateIds:") &&
-			!strings.Contains(v, "alternateIds_") {
-			v = "alternateIds_RefId:" + strings.TrimPrefix(v, "alternateIds:")
-		}
-		upstream.Set(key, v)
-	}
-	srv.vtex.proxyGET(w, "/api/catalog_system/pub/products/search/", upstream)
-}
 
-func parseSearchAvailability(body []byte, requested map[string]struct{}) map[string]skuAvailability {
-	out := make(map[string]skuAvailability)
+func parseSearchAvailability(body []byte, requested map[string]struct{}) map[string]SKUAvailability {
+	out := make(map[string]SKUAvailability)
 	var list []map[string]interface{}
 	if err := json.Unmarshal(body, &list); err != nil || len(list) == 0 {
 		return out
@@ -700,7 +572,7 @@ func parseSearchAvailability(body []byte, requested map[string]struct{}) map[str
 			}
 		}
 
-		entry := skuAvailability{
+		entry := SKUAvailability{
 			InStock:   isAvailable && qty > 0 && price > 0,
 			Quantity:  qty,
 			Price:     price,
@@ -719,7 +591,7 @@ func parseSearchAvailability(body []byte, requested map[string]struct{}) map[str
 // KnownUnavailableSet returns a lock-free snapshot of SKUs currently cached
 // as out-of-stock / missing / imageless so the ranker can skip them during
 // candidate scoring instead of repeatedly wasting top-K slots on dead SKUs.
-func (v *vtexCatalog) KnownUnavailableSet() map[string]struct{} {
+func (v *VTEXClient) KnownUnavailableSet() map[string]struct{} {
 	if v == nil {
 		return nil
 	}
@@ -735,8 +607,8 @@ func (v *vtexCatalog) KnownUnavailableSet() map[string]struct{} {
 	return out
 }
 
-func (v *vtexCatalog) resolveAvailabilityBatch(refIDs []string) map[string]skuAvailability {
-	result := make(map[string]skuAvailability, len(refIDs))
+func (v *VTEXClient) ResolveAvailabilityBatch(refIDs []string) map[string]SKUAvailability {
+	result := make(map[string]SKUAvailability, len(refIDs))
 	if v == nil || len(refIDs) == 0 {
 		return result
 	}
@@ -809,7 +681,7 @@ func (v *vtexCatalog) resolveAvailabilityBatch(refIDs []string) map[string]skuAv
 				qRef.Add("fq", "alternateIds_RefId:"+id)
 			}
 
-			resolved := make(map[string]skuAvailability)
+			resolved := make(map[string]SKUAvailability)
 			if body, status, err := v.fetchGET("/api/catalog_system/pub/products/search/", qRef); err == nil && (status == http.StatusOK || status == http.StatusPartialContent) {
 				for id, entry := range parseSearchAvailability(body, reqSet) {
 					resolved[id] = entry
@@ -841,7 +713,7 @@ func (v *vtexCatalog) resolveAvailabilityBatch(refIDs []string) map[string]skuAv
 			expNow := time.Now()
 			v.availMu.Lock()
 			if v.availCache == nil {
-				v.availCache = make(map[string]skuAvailability)
+				v.availCache = make(map[string]SKUAvailability)
 			}
 			for _, id := range chunk {
 				entry, ok := resolved[id]
@@ -862,4 +734,10 @@ func (v *vtexCatalog) resolveAvailabilityBatch(refIDs []string) map[string]skuAv
 	wg.Wait()
 
 	return result
+}
+
+// SetTTLs configures the positive and negative availability cache TTLs (for tests).
+func (v *VTEXClient) SetTTLs(availTTL, missTTL time.Duration) {
+	v.availTTL = availTTL
+	v.missTTL = missTTL
 }
