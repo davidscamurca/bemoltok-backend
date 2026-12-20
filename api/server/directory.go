@@ -3,12 +3,11 @@ package main
 import (
 	"bufio"
 	"context"
-	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/hex"
 	"log"
 	"os"
 	"strings"
+
+	"github.com/bemol/bmltok-api/internal/auth"
 )
 
 // The email→id_cliente directory is loaded as a privacy-preserving map keyed by
@@ -16,14 +15,6 @@ import (
 // service: the hashing happens offline (tools/hashdir) and only the hashed
 // artifact is shipped. The same secret here lets us hash a logged-in user's
 // email and look up their Bemol ID_CLIENTE for automatic linking.
-
-// hmacEmail returns the lookup key for an email, applying the same
-// normalization (lower + trim) the offline tool uses.
-func hmacEmail(secret, email string) string {
-	mac := hmac.New(sha256.New, []byte(secret))
-	mac.Write([]byte(strings.ToLower(strings.TrimSpace(email))))
-	return hex.EncodeToString(mac.Sum(nil))
-}
 
 // loadDirectory reads the hashed artifact (email_hmac;id_cliente) into a map.
 // A missing file is not fatal: the service runs without auto-link (users fall
@@ -68,7 +59,7 @@ func (srv *Server) tryAutoLink(ctx context.Context, uid, email string) (*UserPro
 	if len(srv.directory) == 0 || srv.directoryHMACSecret == "" || email == "" {
 		return nil, false
 	}
-	id, ok := srv.directory[hmacEmail(srv.directoryHMACSecret, email)]
+	id, ok := srv.directory[auth.HmacEmail(srv.directoryHMACSecret, email)]
 	if !ok {
 		return nil, false
 	}

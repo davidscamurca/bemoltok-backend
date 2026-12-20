@@ -1,4 +1,4 @@
-package main
+package auth
 
 import (
 	"context"
@@ -16,9 +16,11 @@ import (
 	"time"
 
 	"cloud.google.com/go/firestore"
-	"firebase.google.com/go/v4/auth"
+	fbauth "firebase.google.com/go/v4/auth"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
+	"github.com/bemol/bmltok-api/internal/httpx"
 )
 
 // otp.html is the branded email body; {{code}} is replaced with the 6-digit
@@ -48,8 +50,8 @@ type otpDoc struct {
 // otpEnabled reports whether the email-OTP flow can run: it needs Firebase
 // (custom token + user lookup), SendGrid (to email the code) and the HMAC secret
 // (to key the doc and hash codes).
-func (srv *Server) otpEnabled() bool {
-	return srv.fb != nil && srv.sendLink != nil && srv.directoryHMACSecret != ""
+func (s *Service) otpEnabled() bool {
+	return s.fbAuth != nil && s.fs != nil && s.mailer != nil && s.cfg.HMACSecret != ""
 }
 
 // hmacCode binds the stored hash to the email so a code is only valid for the
@@ -73,83 +75,84 @@ type requestCodeRequest struct {
 	Email string `json:"email"`
 }
 
-// handleRequestCode generates a 6-digit code, stores its HMAC (with TTL) in
+// HandleRequestCode generates a 6-digit code, stores its HMAC (with TTL) in
 // Firestore and emails it via SendGrid. Public (pre-login): does its own domain
 // validation, X-App-Key gate and rate limiting, and always answers 204 so it
 // never reveals whether an email is registered.
-func (srv *Server) handleRequestCode(w http.ResponseWriter, r *http.Request) {
-	srv.requestCodeCore(w, r, false)
+func (s *Service) HandleRequestCode(w http.ResponseWriter, r *http.Request) {
+	s.requestCodeCore(w, r, false)
 }
 
-func (srv *Server) handleAdminRequestCode(w http.ResponseWriter, r *http.Request) {
-	applyCORSHeaders(w)
+// HandleAdminRequestCode handles OTP code generation for the Admin Web panel.
+func (s *Service) HandleAdminRequestCode(w http.ResponseWriter, r *http.Request) {
+	httpx.ApplyCORSHeaders(w)
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	srv.requestCodeCore(w, r, true)
+	s.requestCodeCore(w, r, true)
 }
 
-func (srv *Server) requestCodeCore(w http.ResponseWriter, r *http.Request, adminFlow bool) {
+func (s *Service) requestCodeCore(w http.ResponseWriter, r *http.Request, adminFlow bool) {
 	if r.Method != http.MethodPost {
-		writeJSON(w, 405, map[string]string{"error": "method not allowed"})
+		httpx.WriteJSON(w, 405, map[string]string{"error": "method not allowed"})
 		return
 	}
-	if !srv.otpEnabled() {
-		writeJSON(w, 503, map[string]string{"error": "otp not configured"})
+	if !s.otpEnabled() {
+		httpx.WriteJSON(w, 503, map[string]string{"error": "otp not configured"})
 		return
 	}
-	if !adminFlow && !srv.sendLink.authorizeAppKey(r) {
-		writeJSON(w, 401, map[string]string{"error": "unauthorized"})
+	if !adminFlow && !s.mailer.AuthorizeAppKey(r) {
+		httpx.WriteJSON(w, 401, map[string]string{"error": "unauthorized"})
 		return
 	}
 
 	var req requestCodeRequest
-	if !decodeJSONBody(w, r, &req) {
+	if !httpx.DecodeJSONBody(w, r, &req) {
 		return
 	}
 	email := strings.ToLower(strings.TrimSpace(req.Email))
 	if email == "" || !strings.Contains(email, "@") {
-		writeJSON(w, 400, map[string]string{"error": "invalid email"})
+		httpx.WriteJSON(w, 400, map[string]string{"error": "invalid email"})
 		return
 	}
-	if srv.allowedEmailDomain != "" && !emailInDomain(email, srv.allowedEmailDomain) {
-		writeJSON(w, 403, map[string]string{"error": "email domain not allowed"})
+	if s.cfg.AllowedEmailDomain != "" && !EmailInDomain(email, s.cfg.AllowedEmailDomain) {
+		httpx.WriteJSON(w, 403, map[string]string{"error": "email domain not allowed"})
 		return
 	}
-	if adminFlow && !srv.isAdmin(r.Context(), "", email) {
-		writeJSON(w, 403, map[string]string{"error": "email is not an authorized administrator"})
+	if adminFlow && !s.IsAdmin(r.Context(), "", email) {
+		httpx.WriteJSON(w, 403, map[string]string{"error": "email is not an authorized administrator"})
 		return
 	}
-	if !srv.sendLink.limiter.allow(email, clientIP(r)) {
-		writeJSON(w, 429, map[string]string{"error": "too many requests; try again shortly"})
+	if !s.mailer.AllowRate(email, httpx.ClientIP(r)) {
+		httpx.WriteJSON(w, 429, map[string]string{"error": "too many requests; try again shortly"})
 		return
 	}
 
 	code, err := generateOTP()
 	if err != nil {
 		log.Printf("otp: generate failed: %v", err)
-		writeJSON(w, 500, map[string]string{"error": "could not generate code"})
+		httpx.WriteJSON(w, 500, map[string]string{"error": "could not generate code"})
 		return
 	}
 
-	docID := hmacEmail(srv.directoryHMACSecret, email)
-	_, err = srv.fb.Firestore.Collection(otpCollection).Doc(docID).Set(r.Context(), otpDoc{
-		CodeHash:  hmacCode(srv.directoryHMACSecret, email, code),
+	docID := HmacEmail(s.cfg.HMACSecret, email)
+	_, err = s.fs.Collection(otpCollection).Doc(docID).Set(r.Context(), otpDoc{
+		CodeHash:  hmacCode(s.cfg.HMACSecret, email, code),
 		ExpiresAt: time.Now().UTC().Add(otpTTL),
 		Attempts:  0,
 		Used:      false,
 	})
 	if err != nil {
 		log.Printf("otp: store failed: %v", err)
-		writeJSON(w, 500, map[string]string{"error": "could not store code"})
+		httpx.WriteJSON(w, 500, map[string]string{"error": "could not store code"})
 		return
 	}
 
 	html := strings.ReplaceAll(otpHTML, "{{code}}", code)
-	if err := srv.sendLink.sendHTML(email, otpSubject, html); err != nil {
+	if err := s.mailer.SendHTML(email, otpSubject, html); err != nil {
 		log.Printf("otp: sendgrid failed: %v", err)
-		writeJSON(w, 502, map[string]string{"error": "could not send email"})
+		httpx.WriteJSON(w, 502, map[string]string{"error": "could not send email"})
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -164,83 +167,84 @@ type verifyCodeResponse struct {
 	CustomToken string `json:"custom_token"`
 }
 
-// handleVerifyCode validates a code and, on success, mints a Firebase custom
+// HandleVerifyCode validates a code and, on success, mints a Firebase custom
 // token for the email's (get-or-created) user. The app exchanges it via
 // signInWithCustomToken to obtain the same ID Token used by every other route.
-func (srv *Server) handleVerifyCode(w http.ResponseWriter, r *http.Request) {
-	srv.verifyCodeCore(w, r, false)
+func (s *Service) HandleVerifyCode(w http.ResponseWriter, r *http.Request) {
+	s.verifyCodeCore(w, r, false)
 }
 
-func (srv *Server) handleAdminVerifyCode(w http.ResponseWriter, r *http.Request) {
-	applyCORSHeaders(w)
+// HandleAdminVerifyCode validates an OTP code for the Admin Web panel.
+func (s *Service) HandleAdminVerifyCode(w http.ResponseWriter, r *http.Request) {
+	httpx.ApplyCORSHeaders(w)
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	srv.verifyCodeCore(w, r, true)
+	s.verifyCodeCore(w, r, true)
 }
 
-func (srv *Server) verifyCodeCore(w http.ResponseWriter, r *http.Request, adminFlow bool) {
+func (s *Service) verifyCodeCore(w http.ResponseWriter, r *http.Request, adminFlow bool) {
 	if r.Method != http.MethodPost {
-		writeJSON(w, 405, map[string]string{"error": "method not allowed"})
+		httpx.WriteJSON(w, 405, map[string]string{"error": "method not allowed"})
 		return
 	}
-	if !srv.otpEnabled() {
-		writeJSON(w, 503, map[string]string{"error": "otp not configured"})
+	if !s.otpEnabled() {
+		httpx.WriteJSON(w, 503, map[string]string{"error": "otp not configured"})
 		return
 	}
-	if !adminFlow && !srv.sendLink.authorizeAppKey(r) {
-		writeJSON(w, 401, map[string]string{"error": "unauthorized"})
+	if !adminFlow && !s.mailer.AuthorizeAppKey(r) {
+		httpx.WriteJSON(w, 401, map[string]string{"error": "unauthorized"})
 		return
 	}
 
 	var req verifyCodeRequest
-	if !decodeJSONBody(w, r, &req) {
+	if !httpx.DecodeJSONBody(w, r, &req) {
 		return
 	}
 	email := strings.ToLower(strings.TrimSpace(req.Email))
 	code := strings.TrimSpace(req.Code)
 	if email == "" || !strings.Contains(email, "@") || code == "" {
-		writeJSON(w, 400, map[string]string{"error": "invalid email or code"})
+		httpx.WriteJSON(w, 400, map[string]string{"error": "invalid email or code"})
 		return
 	}
-	if srv.allowedEmailDomain != "" && !emailInDomain(email, srv.allowedEmailDomain) {
-		writeJSON(w, 403, map[string]string{"error": "email domain not allowed"})
+	if s.cfg.AllowedEmailDomain != "" && !EmailInDomain(email, s.cfg.AllowedEmailDomain) {
+		httpx.WriteJSON(w, 403, map[string]string{"error": "email domain not allowed"})
 		return
 	}
-	if adminFlow && !srv.isAdmin(r.Context(), "", email) {
-		writeJSON(w, 403, map[string]string{"error": "email is not an authorized administrator"})
+	if adminFlow && !s.IsAdmin(r.Context(), "", email) {
+		httpx.WriteJSON(w, 403, map[string]string{"error": "email is not an authorized administrator"})
 		return
 	}
 
 	ctx := r.Context()
-	docRef := srv.fb.Firestore.Collection(otpCollection).Doc(hmacEmail(srv.directoryHMACSecret, email))
+	docRef := s.fs.Collection(otpCollection).Doc(HmacEmail(s.cfg.HMACSecret, email))
 	snap, err := docRef.Get(ctx)
 	if err != nil {
 		if status.Code(err) == codes.NotFound {
-			writeJSON(w, 401, map[string]string{"error": "invalid or expired code"})
+			httpx.WriteJSON(w, 401, map[string]string{"error": "invalid or expired code"})
 			return
 		}
 		log.Printf("otp: read failed: %v", err)
-		writeJSON(w, 500, map[string]string{"error": "could not verify code"})
+		httpx.WriteJSON(w, 500, map[string]string{"error": "could not verify code"})
 		return
 	}
 	var d otpDoc
 	if err := snap.DataTo(&d); err != nil {
-		writeJSON(w, 500, map[string]string{"error": "could not verify code"})
+		httpx.WriteJSON(w, 500, map[string]string{"error": "could not verify code"})
 		return
 	}
 	if d.Used || time.Now().UTC().After(d.ExpiresAt) {
-		writeJSON(w, 401, map[string]string{"error": "invalid or expired code"})
+		httpx.WriteJSON(w, 401, map[string]string{"error": "invalid or expired code"})
 		return
 	}
 	if d.Attempts >= otpMaxAttempts {
-		writeJSON(w, 401, map[string]string{"error": "too many attempts; request a new code"})
+		httpx.WriteJSON(w, 401, map[string]string{"error": "too many attempts; request a new code"})
 		return
 	}
-	if subtle.ConstantTimeCompare([]byte(hmacCode(srv.directoryHMACSecret, email, code)), []byte(d.CodeHash)) != 1 {
+	if subtle.ConstantTimeCompare([]byte(hmacCode(s.cfg.HMACSecret, email, code)), []byte(d.CodeHash)) != 1 {
 		_, _ = docRef.Update(ctx, []firestore.Update{{Path: "attempts", Value: firestore.Increment(1)}})
-		writeJSON(w, 401, map[string]string{"error": "invalid or expired code"})
+		httpx.WriteJSON(w, 401, map[string]string{"error": "invalid or expired code"})
 		return
 	}
 
@@ -249,34 +253,34 @@ func (srv *Server) verifyCodeCore(w http.ResponseWriter, r *http.Request, adminF
 		log.Printf("otp: mark-used failed: %v", err)
 	}
 
-	uid, err := srv.getOrCreateAuthUser(ctx, email)
+	uid, err := s.getOrCreateAuthUser(ctx, email)
 	if err != nil {
 		log.Printf("otp: user resolve failed: %v", err)
-		writeJSON(w, 500, map[string]string{"error": "could not resolve user"})
+		httpx.WriteJSON(w, 500, map[string]string{"error": "could not resolve user"})
 		return
 	}
-	token, err := srv.fb.Auth.CustomToken(ctx, uid)
+	token, err := s.fbAuth.CustomToken(ctx, uid)
 	if err != nil {
 		log.Printf("otp: custom token failed: %v", err)
-		writeJSON(w, 500, map[string]string{"error": "could not mint token"})
+		httpx.WriteJSON(w, 500, map[string]string{"error": "could not mint token"})
 		return
 	}
-	writeJSON(w, 200, verifyCodeResponse{CustomToken: token})
+	httpx.WriteJSON(w, 200, verifyCodeResponse{CustomToken: token})
 }
 
 // getOrCreateAuthUser returns the Firebase uid for an email, creating the user
 // (email marked verified) on first sign-in. Keeping the email on the user record
-// ensures the resulting ID Token carries the email claim that authMiddleware
+// ensures the resulting ID Token carries the email claim that Middleware
 // uses for the domain check and that auto-link relies on.
-func (srv *Server) getOrCreateAuthUser(ctx context.Context, email string) (string, error) {
-	u, err := srv.fb.Auth.GetUserByEmail(ctx, email)
+func (s *Service) getOrCreateAuthUser(ctx context.Context, email string) (string, error) {
+	u, err := s.fbAuth.GetUserByEmail(ctx, email)
 	if err == nil {
 		return u.UID, nil
 	}
-	if !auth.IsUserNotFound(err) {
+	if !fbauth.IsUserNotFound(err) {
 		return "", err
 	}
-	created, err := srv.fb.Auth.CreateUser(ctx, (&auth.UserToCreate{}).Email(email).EmailVerified(true))
+	created, err := s.fbAuth.CreateUser(ctx, (&fbauth.UserToCreate{}).Email(email).EmailVerified(true))
 	if err != nil {
 		return "", err
 	}

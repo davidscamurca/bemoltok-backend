@@ -10,6 +10,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/bemol/bmltok-api/internal/auth"
 )
 
 type memCommentStore struct {
@@ -120,14 +122,13 @@ func (m *memCommentStore) setCommentLike(_ context.Context, productID, commentID
 
 func testCommentServer(store commentStore) *Server {
 	return &Server{
-		authRequired:         true,
+		auth:                 auth.NewService(nil, nil, nil, auth.Config{AuthRequired: true}),
 		commentStoreOverride: store,
 	}
 }
 
 func withAuth(req *http.Request, uid, email string) *http.Request {
-	ctx := context.WithValue(req.Context(), uidKey, uid)
-	ctx = context.WithValue(ctx, emailKey, email)
+	ctx := auth.WithIdentity(req.Context(), uid, email)
 	return req.WithContext(ctx)
 }
 

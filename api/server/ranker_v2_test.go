@@ -9,6 +9,8 @@ import (
 	"net/http/httptest"
 	"testing"
 	"time"
+
+	"github.com/bemol/bmltok-api/internal/auth"
 )
 
 func TestRecommendV2NumericalScenario(t *testing.T) {
@@ -138,7 +140,7 @@ func TestRecommendV2ColdStartAndOnboarding(t *testing.T) {
 	// 2. POST /me/interests with "audio"
 	body, _ := json.Marshal(setInterestsRequest{Categories: []string{"audio"}, Skipped: false})
 	req = httptest.NewRequest(http.MethodPost, "/me/interests", bytes.NewReader(body))
-	req = req.WithContext(context.WithValue(req.Context(), uidKey, "uid_new"))
+	req = req.WithContext(auth.WithIdentity(req.Context(), "uid_new", ""))
 	rr = httptest.NewRecorder()
 	srv.handleSetInterests(rr, req)
 	if rr.Code != http.StatusOK {
@@ -167,7 +169,7 @@ func TestRecommendV2ColdStartAndOnboarding(t *testing.T) {
 	// 4. POST /me/interests skipped=true for another user
 	skipBody, _ := json.Marshal(setInterestsRequest{Skipped: true})
 	req = httptest.NewRequest(http.MethodPost, "/me/interests", bytes.NewReader(skipBody))
-	req = req.WithContext(context.WithValue(req.Context(), uidKey, "uid_skip"))
+	req = req.WithContext(auth.WithIdentity(req.Context(), "uid_skip", ""))
 	rr = httptest.NewRecorder()
 	srv.handleSetInterests(rr, req)
 	if rr.Code != http.StatusOK {
@@ -253,7 +255,7 @@ func TestHandleFeedV2MicroWindowAndExclude(t *testing.T) {
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/feed?version=2&limit=2&exclude=P1", nil)
-	req = req.WithContext(context.WithValue(req.Context(), uidKey, "uid_cold"))
+	req = req.WithContext(auth.WithIdentity(req.Context(), "uid_cold", ""))
 	rr := httptest.NewRecorder()
 	srv.handleFeed(rr, req)
 

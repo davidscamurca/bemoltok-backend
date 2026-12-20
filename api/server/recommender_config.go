@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"log"
 	"net/http"
-	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -19,6 +18,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/bemol/bmltok-api/internal/auth"
 	"github.com/bemol/bmltok-api/internal/httpx"
 )
 
@@ -434,113 +434,9 @@ func (srv *Server) startRecommenderConfigSyncer(interval time.Duration) {
 	}()
 }
 
-// ── Admin Authorization ───────────────────────────────────────────────────────
-
-// isAdmin checks whether a user has administrative privileges.
-func (srv *Server) isAdmin(ctx context.Context, uid, email string) bool {
-	// 1. Environment allowlist bootstrap (ADMIN_EMAILS / ADMIN_UIDS)
-	adminEmails := os.Getenv("ADMIN_EMAILS")
-	if adminEmails != "" && email != "" {
-		for _, e := range strings.Split(adminEmails, ",") {
-			if strings.EqualFold(strings.TrimSpace(e), email) {
-				return true
-			}
-		}
-	}
-	adminUIDs := os.Getenv("ADMIN_UIDS")
-	if adminUIDs != "" && uid != "" {
-		for _, u := range strings.Split(adminUIDs, ",") {
-			if strings.TrimSpace(u) == uid {
-				return true
-			}
-		}
-	}
-
-	// 2. Firestore check in users/{uid} or admin_users/{uid}
-	if srv.fb != nil && srv.fb.Firestore != nil && uid != "" {
-		// Check admin_users/{uid} collection
-		adminDoc, err := srv.fb.Firestore.Collection("admin_users").Doc(uid).Get(ctx)
-		if err == nil && adminDoc.Exists() {
-			data := adminDoc.Data()
-			if active, ok := data["active"].(bool); !ok || active {
-				return true
-			}
-		}
-
-		// Check users/{uid} role / is_admin
-		userDoc, err := srv.fb.Firestore.Collection(usersCollection).Doc(uid).Get(ctx)
-		if err == nil && userDoc.Exists() {
-			data := userDoc.Data()
-			if role, ok := data["role"].(string); ok && strings.EqualFold(role, "admin") {
-				return true
-			}
-			if isAdmin, ok := data["is_admin"].(bool); ok && isAdmin {
-				return true
-			}
-			if isAdmin, ok := data["isAdmin"].(bool); ok && isAdmin {
-				return true
-			}
-		}
-	}
-
-	return false
-}
-
 // applyCORSHeaders sets headers so the Admin Web Panel (Vite/React) can interact cleanly.
 func applyCORSHeaders(w http.ResponseWriter) {
 	httpx.ApplyCORSHeaders(w)
-}
-
-// requireAdmin middleware verifies authentication and checks explicit admin privileges.
-func (srv *Server) requireAdmin(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		applyCORSHeaders(w)
-		if r.Method == http.MethodOptions {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-
-		// Check optional X-Admin-Token for CI/scripts/tools
-		if srv.adminToken != "" {
-			if tok := r.Header.Get("X-Admin-Token"); tok != "" && tok == srv.adminToken {
-				ctx := context.WithValue(r.Context(), uidKey, "admin-token-actor")
-				ctx = context.WithValue(ctx, emailKey, "admin-token@bemol.com.br")
-				next(w, r.WithContext(ctx))
-				return
-			}
-		}
-
-		authHeader := r.Header.Get("Authorization")
-		if !strings.HasPrefix(authHeader, "Bearer ") {
-			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "missing Authorization bearer token"})
-			return
-		}
-
-		if srv.fb == nil || srv.fb.Auth == nil {
-			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "auth service unavailable"})
-			return
-		}
-
-		token := strings.TrimSpace(authHeader[len("Bearer "):])
-		decoded, err := srv.fb.Auth.VerifyIDToken(r.Context(), token)
-		if err != nil {
-			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid token"})
-			return
-		}
-
-		uid := decoded.UID
-		email, _ := decoded.Claims["email"].(string)
-
-		// Verify explicit admin permission
-		if !srv.isAdmin(r.Context(), uid, email) {
-			writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden: user is not an administrator"})
-			return
-		}
-
-		ctx := context.WithValue(r.Context(), uidKey, uid)
-		ctx = context.WithValue(ctx, emailKey, email)
-		next(w, r.WithContext(ctx))
-	}
 }
 
 // ── Diff & Audit Helpers ──────────────────────────────────────────────────────
@@ -691,8 +587,8 @@ func (srv *Server) handleCreateRecommenderConfigDraft(w http.ResponseWriter, r *
 		return
 	}
 
-	actorUID, _ := uidFromContext(r.Context())
-	actorEmail := emailFromContext(r.Context())
+	actorUID, _ := auth.UIDFromContext(r.Context())
+	actorEmail := auth.EmailFromContext(r.Context())
 	now := time.Now().UTC()
 
 	id := input.ID
@@ -841,8 +737,8 @@ func (srv *Server) handleUpdateRecommenderConfigDraft(w http.ResponseWriter, r *
 		return
 	}
 
-	actorUID, _ := uidFromContext(r.Context())
-	actorEmail := emailFromContext(r.Context())
+	actorUID, _ := auth.UIDFromContext(r.Context())
+	actorEmail := auth.EmailFromContext(r.Context())
 	now := time.Now().UTC()
 
 	diff := computeConfigDiff(existing, input)
@@ -912,8 +808,8 @@ func (srv *Server) handleActivateRecommenderConfig(w http.ResponseWriter, r *htt
 		return
 	}
 
-	actorUID, _ := uidFromContext(r.Context())
-	actorEmail := emailFromContext(r.Context())
+	actorUID, _ := auth.UIDFromContext(r.Context())
+	actorEmail := auth.EmailFromContext(r.Context())
 	now := time.Now().UTC()
 
 	// Find and archive previously active config
@@ -1008,8 +904,8 @@ func (srv *Server) handleRollbackRecommenderConfig(w http.ResponseWriter, r *htt
 		return
 	}
 
-	actorUID, _ := uidFromContext(r.Context())
-	actorEmail := emailFromContext(r.Context())
+	actorUID, _ := auth.UIDFromContext(r.Context())
+	actorEmail := auth.EmailFromContext(r.Context())
 	now := time.Now().UTC()
 
 	currentActive := srv.GetActiveRecommenderConfig()
@@ -1124,8 +1020,8 @@ func (srv *Server) handleAdminWeightsConfigs(w http.ResponseWriter, r *http.Requ
 		if !decodeJSONBody(w, r, &payload) {
 			return
 		}
-		actorUID, _ := uidFromContext(r.Context())
-		actorEmail := emailFromContext(r.Context())
+		actorUID, _ := auth.UIDFromContext(r.Context())
+		actorEmail := auth.EmailFromContext(r.Context())
 		now := time.Now().UTC()
 		payload["updated_at"] = now
 		payload["updated_by"] = actorEmail

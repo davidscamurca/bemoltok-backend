@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"google.golang.org/api/iterator"
+
+	"github.com/bemol/bmltok-api/internal/auth"
 )
 
 // Social features: likes, bookmarks and comments persisted per user / product
@@ -93,7 +95,7 @@ func decodeCreateCommentRequest(w http.ResponseWriter, r *http.Request) (createC
 }
 
 func (srv *Server) requireUID(w http.ResponseWriter, r *http.Request) (string, bool) {
-	uid, ok := srv.identify(r)
+	uid, ok := srv.authService().Identify(r)
 	if !ok {
 		writeJSON(w, 401, map[string]string{"error": "missing identity"})
 		return "", false
@@ -276,7 +278,7 @@ func (srv *Server) handleProductComments(w http.ResponseWriter, r *http.Request)
 			writeJSON(w, 400, map[string]string{"error": "invalid text"})
 			return
 		}
-		email := emailFromContext(r.Context())
+		email := auth.EmailFromContext(r.Context())
 		c, err := srv.commentStore().createComment(
 			r.Context(),
 			uid,

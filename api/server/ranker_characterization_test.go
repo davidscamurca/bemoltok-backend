@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"math"
 	"net/http"
@@ -9,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/bemol/bmltok-api/internal/auth"
 )
 
 func almostEqual(a, b, tol float64) bool {
@@ -202,7 +203,7 @@ func TestRecommendAndSimilarHTTPHandlers(t *testing.T) {
 	// 200 via token context + cached clientID
 	srv.clientIDCache["uid_linked"] = "C1"
 	req = httptest.NewRequest(http.MethodGet, "/recommend?k=1", nil)
-	req = req.WithContext(context.WithValue(req.Context(), uidKey, "uid_linked"))
+	req = req.WithContext(auth.WithIdentity(req.Context(), "uid_linked", ""))
 	rec = httptest.NewRecorder()
 	srv.handleRecommend(rec, req)
 	if rec.Code != http.StatusOK {
@@ -212,7 +213,7 @@ func TestRecommendAndSimilarHTTPHandlers(t *testing.T) {
 	// 409 via token context + empty cached clientID (errNoClientLink offline)
 	srv.clientIDCache["uid_unlinked"] = ""
 	req = httptest.NewRequest(http.MethodGet, "/recommend", nil)
-	req = req.WithContext(context.WithValue(req.Context(), uidKey, "uid_unlinked"))
+	req = req.WithContext(auth.WithIdentity(req.Context(), "uid_unlinked", ""))
 	rec = httptest.NewRecorder()
 	srv.handleRecommend(rec, req)
 	if rec.Code != http.StatusConflict {

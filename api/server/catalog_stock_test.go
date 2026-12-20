@@ -1,13 +1,14 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/bemol/bmltok-api/internal/auth"
 )
 
 func TestResolveAvailabilityBatchAndCache(t *testing.T) {
@@ -201,7 +202,7 @@ func TestHandleFeedFiltersOutOfStockProducts(t *testing.T) {
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/feed?cursor=0&limit=10", nil)
-	req = req.WithContext(context.WithValue(req.Context(), uidKey, "uid_1"))
+	req = req.WithContext(auth.WithIdentity(req.Context(), "uid_1", ""))
 	rr := httptest.NewRecorder()
 	srv.handleFeed(rr, req)
 

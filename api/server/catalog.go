@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/bemol/bmltok-api/internal/httpx"
 )
 
 // vtexCatalog proxies Bemol's VTEX Catalog API so AppKey/AppToken never ship
@@ -52,7 +54,7 @@ func newVtexCatalog() *vtexCatalog {
 	if key == "" || tok == "" {
 		return nil
 	}
-	host := envOr("VTEX_HOST", "bemol.vtexcommercestable.com.br")
+	host := httpx.EnvOr("VTEX_HOST", "bemol.vtexcommercestable.com.br")
 	return &vtexCatalog{
 		host:       host,
 		appKey:     key,

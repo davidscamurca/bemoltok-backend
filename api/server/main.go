@@ -22,6 +22,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/bemol/bmltok-api/internal/auth"
 	"github.com/bemol/bmltok-api/internal/httpx"
 	"github.com/bemol/bmltok-api/internal/media"
 )
@@ -167,9 +168,8 @@ type Server struct {
 	artifactsDir string
 
 	// Auth / identity (Phase 2).
-	fb                 *FirebaseClients
-	authRequired       bool   // when false, legacy X-User-Id is accepted as fallback
-	allowedEmailDomain string // e.g. "bemol.com.br"; empty disables the check
+	fb   *FirebaseClients
+	auth *auth.Service
 
 	// adminToken guards /admin/reload. When empty the endpoint is disabled
 	// (returns 503) so it is never publicly callable by accident.
@@ -180,10 +180,6 @@ type Server struct {
 	// the artifact is absent (users fall back to manual entry).
 	directory           map[string]string
 	directoryHMACSecret string
-
-	// sendLink powers POST /auth/send-link (magic link via SendGrid). nil when
-	// SENDGRID_API_KEY is unset, which disables the endpoint.
-	sendLink *sendLinkService
 
 	// media signs GCS V4 URLs for both avatars and UGC posts.
 	media *media.Store
@@ -780,13 +776,20 @@ func (srv *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (srv *Server) authService() *auth.Service {
+	if srv.auth != nil {
+		return srv.auth
+	}
+	return auth.NewService(nil, nil, nil, auth.Config{AdminToken: srv.adminToken})
+}
+
 func (srv *Server) handleRecommend(w http.ResponseWriter, r *http.Request) {
 	// Two shapes are supported during the auth rollout:
 	//   - Legacy: GET /recommend/{client_id}  (client_id in the path)
 	//   - New:    GET /recommend               (client_id resolved from the token)
 	clientID := strings.Trim(strings.TrimPrefix(r.URL.Path, "/recommend"), "/")
 	if clientID == "" {
-		uid, ok := uidFromContext(r.Context())
+		uid, ok := auth.UIDFromContext(r.Context())
 		if !ok {
 			writeJSON(w, 401, map[string]string{"error": "missing client_id or auth token"})
 			return
@@ -900,7 +903,7 @@ func (srv *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 405, map[string]string{"error": "method not allowed"})
 		return
 	}
-	userID, ok := srv.identify(r)
+	userID, ok := srv.authService().Identify(r)
 	if !ok {
 		writeJSON(w, 401, map[string]string{"error": "missing identity (Bearer token or X-User-Id)"})
 		return
@@ -956,7 +959,7 @@ func (srv *Server) handleClickout(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 405, map[string]string{"error": "method not allowed"})
 		return
 	}
-	userID, ok := srv.identify(r)
+	userID, ok := srv.authService().Identify(r)
 	if !ok {
 		writeJSON(w, 401, map[string]string{"error": "missing identity (Bearer token or X-User-Id)"})
 		return
@@ -1028,8 +1031,8 @@ func (srv *Server) handleExperiments(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 405, map[string]string{"error": "method not allowed"})
 		return
 	}
-	userID, ok := srv.identify(r)
-	if !ok && !srv.authRequired {
+	userID, ok := srv.authService().Identify(r)
+	if !ok && !srv.authService().AuthRequired() {
 		// Legacy callers passed the identity as a query param.
 		userID = r.URL.Query().Get("user_id")
 		ok = userID != ""
@@ -1086,12 +1089,12 @@ func (srv *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 503, map[string]string{"error": "auth not configured"})
 		return
 	}
-	uid, ok := uidFromContext(r.Context())
+	uid, ok := auth.UIDFromContext(r.Context())
 	if !ok {
 		writeJSON(w, 401, map[string]string{"error": "authentication required"})
 		return
 	}
-	profile, err := srv.getOrCreateUser(r.Context(), uid, emailFromContext(r.Context()))
+	profile, err := srv.getOrCreateUser(r.Context(), uid, auth.EmailFromContext(r.Context()))
 	if err != nil {
 		writeJSON(w, 500, map[string]string{"error": "profile error: " + err.Error()})
 		return
@@ -1215,7 +1218,7 @@ func (srv *Server) handleSetInterests(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 405, map[string]string{"error": "method not allowed"})
 		return
 	}
-	uid, ok := uidFromContext(r.Context())
+	uid, ok := auth.UIDFromContext(r.Context())
 	if !ok {
 		writeJSON(w, 401, map[string]string{"error": "authentication required"})
 		return
@@ -1264,7 +1267,7 @@ func (srv *Server) handleSetClientID(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 503, map[string]string{"error": "auth not configured"})
 		return
 	}
-	uid, ok := uidFromContext(r.Context())
+	uid, ok := auth.UIDFromContext(r.Context())
 	if !ok {
 		writeJSON(w, 401, map[string]string{"error": "authentication required"})
 		return
@@ -1377,15 +1380,18 @@ func main() {
 	}
 	log.Printf("Loaded in %.1fs", time.Since(t0).Seconds())
 
+	authRequired := os.Getenv("AUTH_REQUIRED") == "true"
+	allowedEmailDomain := os.Getenv("ALLOWED_EMAIL_DOMAIN")
+	adminToken := os.Getenv("ADMIN_TOKEN")
+	dirHMACSecret := os.Getenv("DIRECTORY_HMAC_SECRET")
+
 	srv := &Server{
-		idx:                idx,
-		artifactsDir:       artifactsDir,
-		productStats:       make(map[string]ProductStats),
-		clientIDCache:      make(map[string]string),
-		authRequired:        os.Getenv("AUTH_REQUIRED") == "true",
-		allowedEmailDomain:  os.Getenv("ALLOWED_EMAIL_DOMAIN"),
-		adminToken:          os.Getenv("ADMIN_TOKEN"),
-		directoryHMACSecret: os.Getenv("DIRECTORY_HMAC_SECRET"),
+		idx:                 idx,
+		artifactsDir:        artifactsDir,
+		productStats:        make(map[string]ProductStats),
+		clientIDCache:       make(map[string]string),
+		adminToken:          adminToken,
+		directoryHMACSecret: dirHMACSecret,
 		filterVtexStock:     os.Getenv("FILTER_VTEX_STOCK") != "false",
 	}
 	srv.profiles = NewUserProfileStore(nil, defaultMaxCachedUsers)
@@ -1404,9 +1410,10 @@ func main() {
 		log.Printf("Email directory loaded: %d entries from %s", len(dir), dirPath)
 	}
 
-	// Magic-link sender (SendGrid). Optional: nil disables POST /auth/send-link.
-	if srv.sendLink = newSendLinkService(); srv.sendLink != nil {
-		log.Printf("Magic-link sender enabled (from=%s)", srv.sendLink.from)
+	// Magic-link / OTP sender (SendGrid). Optional: nil disables email auth endpoints.
+	mailer := auth.NewMailerFromEnv()
+	if mailer != nil {
+		log.Printf("Magic-link sender enabled (from=%s)", mailer.From())
 	} else {
 		log.Printf("Magic-link sender disabled (SENDGRID_API_KEY unset)")
 	}
@@ -1430,14 +1437,26 @@ func main() {
 	// and token verification are unavailable. If AUTH_REQUIRED=true the absence
 	// of Firebase is fatal, since no request could authenticate.
 	if fb, err := initFirebase(context.Background()); err != nil {
-		if srv.authRequired {
+		if authRequired {
 			log.Fatalf("Firebase init failed and AUTH_REQUIRED=true: %v", err)
 		}
 		log.Printf("WARNING: Firebase unavailable (%v) — auth, events and UCB disabled", err)
+		srv.auth = auth.NewService(nil, nil, mailer, auth.Config{
+			AuthRequired:       authRequired,
+			AllowedEmailDomain: allowedEmailDomain,
+			AdminToken:         adminToken,
+			HMACSecret:         dirHMACSecret,
+		})
 	} else {
 		srv.fb = fb
+		srv.auth = auth.NewService(fb.Auth, fb.Firestore, mailer, auth.Config{
+			AuthRequired:       authRequired,
+			AllowedEmailDomain: allowedEmailDomain,
+			AdminToken:         adminToken,
+			HMACSecret:         dirHMACSecret,
+		})
 		log.Printf("Firebase initialized (auth_required=%v, allowed_domain=%q)",
-			srv.authRequired, srv.allowedEmailDomain)
+			authRequired, allowedEmailDomain)
 		// UCB1 stats are sourced from Firestore (product_stats), maintained
 		// inline by handleEvents/handleClickout.
 		srv.startStatsRefresh()
@@ -1446,7 +1465,7 @@ func main() {
 		// signer SA cannot be resolved. Signing uses IAM signBlob (no key file),
 		// so the runtime SA needs roles/iam.serviceAccountTokenCreator on itself.
 		// UGC_SIGNER_SA must be the runtime SA email (used as the V4 GoogleAccessID).
-		bucket := envOr("UGC_BUCKET", "bemoltok-dev-ugc")
+		bucket := httpx.EnvOr("UGC_BUCKET", "bemoltok-dev-ugc")
 		signerSA := os.Getenv("UGC_SIGNER_SA")
 		if signerSA == "" {
 			log.Printf("WARNING: UGC posts disabled (set UGC_SIGNER_SA to the runtime SA email)")
@@ -1499,74 +1518,75 @@ func main() {
 }
 
 func (srv *Server) routes() *http.ServeMux {
+	authSvc := srv.authService()
 	mux := http.NewServeMux()
 	// Public.
 	mux.HandleFunc("/health", srv.handleHealth)
 	mux.HandleFunc("/similar/", srv.handleSimilar)
 	mux.HandleFunc("/trends", srv.handleTrends)
-	mux.HandleFunc("/auth/send-link", srv.handleSendLink)
-	mux.HandleFunc("/auth/request-code", srv.handleRequestCode)
-	mux.HandleFunc("/auth/verify-code", srv.handleVerifyCode)
-	mux.HandleFunc("/admin/auth/request-code", srv.handleAdminRequestCode)
-	mux.HandleFunc("/admin/auth/verify-code", srv.handleAdminVerifyCode)
+	mux.HandleFunc("/auth/send-link", authSvc.HandleSendLink)
+	mux.HandleFunc("/auth/request-code", authSvc.HandleRequestCode)
+	mux.HandleFunc("/auth/verify-code", authSvc.HandleVerifyCode)
+	mux.HandleFunc("/admin/auth/request-code", authSvc.HandleAdminRequestCode)
+	mux.HandleFunc("/admin/auth/verify-code", authSvc.HandleAdminVerifyCode)
 	mux.HandleFunc("/admin/reload", srv.handleAdminReload)
 
 	// Public / Client configuration endpoints.
 	mux.HandleFunc("/config/weights", srv.handleConfigWeights)
 	mux.HandleFunc("/config/recommender", srv.handleConfigRecommender)
 
-	// Admin remote config & audit endpoints (protected by requireAdmin).
-	mux.HandleFunc("/admin/recommender/configs", srv.requireAdmin(srv.handleAdminRecommenderConfigs))
-	mux.HandleFunc("/admin/recommender/configs/", srv.requireAdmin(srv.handleAdminRecommenderConfigsSub))
-	mux.HandleFunc("/admin/recommender/audit", srv.requireAdmin(srv.handleAdminRecommenderAudit))
-	mux.HandleFunc("/admin/weights/configs", srv.requireAdmin(srv.handleAdminWeightsConfigs))
-	mux.HandleFunc("/admin/weights/configs/", srv.requireAdmin(srv.handleAdminWeightsConfigsSub))
-	mux.HandleFunc("/admin/merchandising/rules", srv.requireAdmin(srv.handleAdminMerchandisingRules))
-	mux.HandleFunc("/admin/merchandising/rules/", srv.requireAdmin(srv.handleAdminMerchandisingRulesSub))
-	mux.HandleFunc("/admin/merchandising/preview", srv.requireAdmin(srv.handleAdminMerchandisingPreview))
-	mux.HandleFunc("/admin/metrics/pilot", srv.requireAdmin(srv.handleAdminPilotMetrics))
-	mux.HandleFunc("/admin/mock-posts", srv.requireAdmin(srv.handleAdminMockPosts))
-	mux.HandleFunc("/admin/mock-posts/", srv.requireAdmin(srv.handleAdminMockPostsSub))
-	mux.HandleFunc("/admin/diagnostics/integrations", srv.requireAdmin(srv.handleAdminDiagnosticsIntegrations))
-	mux.HandleFunc("/admin/diagnostics/besearch-probe", srv.requireAdmin(srv.handleAdminBesearchProbe))
+	// Admin remote config & audit endpoints (protected by RequireAdmin).
+	mux.HandleFunc("/admin/recommender/configs", authSvc.RequireAdmin(srv.handleAdminRecommenderConfigs))
+	mux.HandleFunc("/admin/recommender/configs/", authSvc.RequireAdmin(srv.handleAdminRecommenderConfigsSub))
+	mux.HandleFunc("/admin/recommender/audit", authSvc.RequireAdmin(srv.handleAdminRecommenderAudit))
+	mux.HandleFunc("/admin/weights/configs", authSvc.RequireAdmin(srv.handleAdminWeightsConfigs))
+	mux.HandleFunc("/admin/weights/configs/", authSvc.RequireAdmin(srv.handleAdminWeightsConfigsSub))
+	mux.HandleFunc("/admin/merchandising/rules", authSvc.RequireAdmin(srv.handleAdminMerchandisingRules))
+	mux.HandleFunc("/admin/merchandising/rules/", authSvc.RequireAdmin(srv.handleAdminMerchandisingRulesSub))
+	mux.HandleFunc("/admin/merchandising/preview", authSvc.RequireAdmin(srv.handleAdminMerchandisingPreview))
+	mux.HandleFunc("/admin/metrics/pilot", authSvc.RequireAdmin(srv.handleAdminPilotMetrics))
+	mux.HandleFunc("/admin/mock-posts", authSvc.RequireAdmin(srv.handleAdminMockPosts))
+	mux.HandleFunc("/admin/mock-posts/", authSvc.RequireAdmin(srv.handleAdminMockPostsSub))
+	mux.HandleFunc("/admin/diagnostics/integrations", authSvc.RequireAdmin(srv.handleAdminDiagnosticsIntegrations))
+	mux.HandleFunc("/admin/diagnostics/besearch-probe", authSvc.RequireAdmin(srv.handleAdminBesearchProbe))
 
-	// Identity-aware routes. authMiddleware verifies a Bearer token when present
+	// Identity-aware routes. authSvc.Middleware verifies a Bearer token when present
 	// and, while authRequired=false, lets legacy (X-User-Id / path) requests pass.
-	mux.HandleFunc("/feed", srv.authMiddleware(srv.handleFeed))
-	mux.HandleFunc("/recommend/", srv.authMiddleware(srv.handleRecommend)) // legacy /recommend/{id}
-	mux.HandleFunc("/recommend", srv.authMiddleware(srv.handleRecommend))  // new token flow
-	mux.HandleFunc("/events", srv.authMiddleware(srv.handleEvents))
-	mux.HandleFunc("/clickout", srv.authMiddleware(srv.handleClickout))
-	mux.HandleFunc("/experiments", srv.authMiddleware(srv.handleExperiments))
+	mux.HandleFunc("/feed", authSvc.Middleware(srv.handleFeed))
+	mux.HandleFunc("/recommend/", authSvc.Middleware(srv.handleRecommend)) // legacy /recommend/{id}
+	mux.HandleFunc("/recommend", authSvc.Middleware(srv.handleRecommend))  // new token flow
+	mux.HandleFunc("/events", authSvc.Middleware(srv.handleEvents))
+	mux.HandleFunc("/clickout", authSvc.Middleware(srv.handleClickout))
+	mux.HandleFunc("/experiments", authSvc.Middleware(srv.handleExperiments))
 
 	// Auth-only.
-	mux.HandleFunc("/me", srv.authMiddleware(srv.handleMe))
-	mux.HandleFunc("/me/profile", srv.authMiddleware(srv.handleUpdateProfile))
-	mux.HandleFunc("/me/avatar-upload-url", srv.authMiddleware(srv.handleAvatarUploadURL))
-	mux.HandleFunc("/me/client-id", srv.authMiddleware(srv.handleSetClientID))
-	mux.HandleFunc("/me/interests", srv.authMiddleware(srv.handleSetInterests))
-	mux.HandleFunc("/onboarding/categories", srv.authMiddleware(srv.handleOnboardingCategories))
-	mux.HandleFunc("/me/likes", srv.authMiddleware(srv.handleMeLikes))
-	mux.HandleFunc("/me/likes/", srv.authMiddleware(srv.handleMeLikes))
-	mux.HandleFunc("/me/bookmarks", srv.authMiddleware(srv.handleMeBookmarks))
-	mux.HandleFunc("/me/bookmarks/", srv.authMiddleware(srv.handleMeBookmarks))
-	mux.HandleFunc("/products/", srv.authMiddleware(srv.handleProductComments))
+	mux.HandleFunc("/me", authSvc.Middleware(srv.handleMe))
+	mux.HandleFunc("/me/profile", authSvc.Middleware(srv.handleUpdateProfile))
+	mux.HandleFunc("/me/avatar-upload-url", authSvc.Middleware(srv.handleAvatarUploadURL))
+	mux.HandleFunc("/me/client-id", authSvc.Middleware(srv.handleSetClientID))
+	mux.HandleFunc("/me/interests", authSvc.Middleware(srv.handleSetInterests))
+	mux.HandleFunc("/onboarding/categories", authSvc.Middleware(srv.handleOnboardingCategories))
+	mux.HandleFunc("/me/likes", authSvc.Middleware(srv.handleMeLikes))
+	mux.HandleFunc("/me/likes/", authSvc.Middleware(srv.handleMeLikes))
+	mux.HandleFunc("/me/bookmarks", authSvc.Middleware(srv.handleMeBookmarks))
+	mux.HandleFunc("/me/bookmarks/", authSvc.Middleware(srv.handleMeBookmarks))
+	mux.HandleFunc("/products/", authSvc.Middleware(srv.handleProductComments))
 
 	// UGC posts (auth-only). /posts: POST creates + GET lists own; the subpath
 	// handles POST /posts/{id}/complete.
-	mux.HandleFunc("/posts", srv.authMiddleware(srv.handlePosts))
-	mux.HandleFunc("/posts/", srv.authMiddleware(srv.handlePostsSub))
+	mux.HandleFunc("/posts", authSvc.Middleware(srv.handlePosts))
+	mux.HandleFunc("/posts/", authSvc.Middleware(srv.handlePostsSub))
 
 	// VTEX catalog proxy (auth-only). Keys stay on the BFF; the app uses Bearer.
-	mux.HandleFunc("/catalog/products/batch", srv.authMiddleware(srv.handleCatalogProductsBatch))
-	mux.HandleFunc("/catalog/sku/", srv.authMiddleware(srv.handleCatalogSKU))
-	mux.HandleFunc("/catalog/search", srv.authMiddleware(srv.handleCatalogSearch))
+	mux.HandleFunc("/catalog/products/batch", authSvc.Middleware(srv.handleCatalogProductsBatch))
+	mux.HandleFunc("/catalog/sku/", authSvc.Middleware(srv.handleCatalogSKU))
+	mux.HandleFunc("/catalog/search", authSvc.Middleware(srv.handleCatalogSearch))
 
 	// BeSearch APIM proxy (auth-only). Entra ID + APIM keys stay on the BFF.
-	mux.HandleFunc("/besearch/v1/", srv.authMiddleware(srv.handleBesearchProxy))
+	mux.HandleFunc("/besearch/v1/", authSvc.Middleware(srv.handleBesearchProxy))
 
 	// Public user profiles (auth-only).
-	mux.HandleFunc("/users/", srv.authMiddleware(srv.handleUsersSub))
+	mux.HandleFunc("/users/", authSvc.Middleware(srv.handleUsersSub))
 
 	return mux
 }

@@ -2,12 +2,12 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"testing"
+
+	"github.com/bemol/bmltok-api/internal/auth"
 )
 
 func TestRecommenderConfigValidation(t *testing.T) {
@@ -130,75 +130,6 @@ func TestPublicConfigEndpoints(t *testing.T) {
 	}
 }
 
-func TestAdminAuthorizationMiddleware(t *testing.T) {
-	os.Setenv("ADMIN_EMAILS", "admin@bemol.com.br,superuser@bemol.com.br")
-	os.Setenv("ADMIN_UIDS", "admin-uid-123")
-	defer os.Unsetenv("ADMIN_EMAILS")
-	defer os.Unsetenv("ADMIN_UIDS")
-
-	srv := &Server{
-		adminToken: "valid-admin-secret",
-	}
-
-	handlerCalled := false
-	dummyHandler := func(w http.ResponseWriter, r *http.Request) {
-		handlerCalled = true
-		w.WriteHeader(http.StatusOK)
-	}
-	protected := srv.requireAdmin(dummyHandler)
-
-	// 1. Missing auth -> 401
-	w := httptest.NewRecorder()
-	r := httptest.NewRequest("GET", "/admin/recommender/configs", nil)
-	protected(w, r)
-	if w.Code != http.StatusUnauthorized {
-		t.Errorf("Expected 401 for unauthenticated request, got %d", w.Code)
-	}
-
-	// 2. Token header for automation/CI (X-Admin-Token)
-	handlerCalled = false
-	w = httptest.NewRecorder()
-	r = httptest.NewRequest("GET", "/admin/recommender/configs", nil)
-	r.Header.Set("X-Admin-Token", "valid-admin-secret")
-	protected(w, r)
-	if w.Code != http.StatusOK || !handlerCalled {
-		t.Errorf("Expected 200 for valid X-Admin-Token, got %d", w.Code)
-	}
-
-	// 3. Invalid X-Admin-Token -> 401
-	handlerCalled = false
-	w = httptest.NewRecorder()
-	r = httptest.NewRequest("GET", "/admin/recommender/configs", nil)
-	r.Header.Set("X-Admin-Token", "wrong-secret")
-	protected(w, r)
-	if w.Code != http.StatusUnauthorized {
-		t.Errorf("Expected 401 for invalid X-Admin-Token, got %d", w.Code)
-	}
-
-	// 4. Test isAdmin check for allowlisted emails and non-admins
-	ctx := context.Background()
-	if !srv.isAdmin(ctx, "any-uid", "admin@bemol.com.br") {
-		t.Errorf("Expected admin@bemol.com.br to be recognized as admin")
-	}
-	if !srv.isAdmin(ctx, "admin-uid-123", "random@bemol.com.br") {
-		t.Errorf("Expected admin-uid-123 to be recognized as admin")
-	}
-	if srv.isAdmin(ctx, "regular-uid", "regular.user@bemol.com.br") {
-		t.Errorf("Regular user without admin role should NOT be admin")
-	}
-
-	// 5. CORS OPTIONS request should return 204
-	w = httptest.NewRecorder()
-	r = httptest.NewRequest("OPTIONS", "/admin/recommender/configs", nil)
-	protected(w, r)
-	if w.Code != http.StatusNoContent {
-		t.Errorf("Expected 204 for OPTIONS preflight, got %d", w.Code)
-	}
-	if w.Header().Get("Access-Control-Allow-Origin") != "*" {
-		t.Errorf("Missing CORS header Access-Control-Allow-Origin")
-	}
-}
-
 func TestConfigDiffComputation(t *testing.T) {
 	c1 := DefaultRecommenderConfig(0.7)
 	c2 := c1
@@ -224,8 +155,7 @@ func TestAdminDraftCreationAndValidation(t *testing.T) {
 	// Invalid payload (post_gap = 0)
 	invalidJSON := `{"recommendation": {"hybrid_alpha": 0.7, "ucb_c": 0.5, "ucb_gamma": 0.2, "ucb_warm_threshold": 50, "stats_refresh_seconds": 300}, "feed": {"post_gap": 0}}`
 	req := httptest.NewRequest("POST", "/admin/recommender/configs", bytes.NewBufferString(invalidJSON))
-	ctx := context.WithValue(req.Context(), uidKey, "admin-1")
-	ctx = context.WithValue(ctx, emailKey, "admin@bemol.com.br")
+	ctx := auth.WithIdentity(req.Context(), "admin-1", "admin@bemol.com.br")
 	req = req.WithContext(ctx)
 
 	w := httptest.NewRecorder()

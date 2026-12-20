@@ -14,6 +14,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/bemol/bmltok-api/internal/auth"
 	"github.com/bemol/bmltok-api/internal/media"
 )
 
@@ -167,7 +168,7 @@ func (srv *Server) handlePosts(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 503, map[string]string{"error": "posts not configured"})
 		return
 	}
-	uid, ok := uidFromContext(r.Context())
+	uid, ok := auth.UIDFromContext(r.Context())
 	if !ok {
 		writeJSON(w, 401, map[string]string{"error": "authentication required"})
 		return
@@ -193,7 +194,7 @@ func (srv *Server) handlePostsSub(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 503, map[string]string{"error": "posts not configured"})
 		return
 	}
-	uid, ok := uidFromContext(r.Context())
+	uid, ok := auth.UIDFromContext(r.Context())
 	if !ok {
 		writeJSON(w, 401, map[string]string{"error": "authentication required"})
 		return
@@ -394,7 +395,7 @@ func (srv *Server) completePost(w http.ResponseWriter, r *http.Request, uid, pos
 	doc.Status = postStatusPublished
 	doc.PublishedAt = &now
 	if doc.AuthorLabel == "" {
-		doc.AuthorLabel = authorDisplayLabel(emailFromContext(ctx))
+		doc.AuthorLabel = authorDisplayLabel(auth.EmailFromContext(ctx))
 	}
 	if _, err := ref.Set(ctx, doc); err != nil {
 		log.Printf("posts: publish failed: %v", err)

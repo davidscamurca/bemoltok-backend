@@ -15,6 +15,8 @@ import (
 	"google.golang.org/api/iterator"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
+	"github.com/bemol/bmltok-api/internal/auth"
 )
 
 const (
@@ -531,8 +533,8 @@ func (srv *Server) handleAdminMerchandisingRules(w http.ResponseWriter, r *http.
 			return
 		}
 		now := time.Now().UTC()
-		actorUID, _ := uidFromContext(r.Context())
-		actorEmail := emailFromContext(r.Context())
+		actorUID, _ := auth.UIDFromContext(r.Context())
+		actorEmail := auth.EmailFromContext(r.Context())
 		if rule.ID == "" {
 			rule.ID = fmt.Sprintf("merch_%d", now.UnixNano())
 		}
@@ -572,8 +574,8 @@ func (srv *Server) handleAdminMerchandisingRulesSub(w http.ResponseWriter, r *ht
 		return
 	}
 	now := time.Now().UTC()
-	actorUID, _ := uidFromContext(r.Context())
-	actorEmail := emailFromContext(r.Context())
+	actorUID, _ := auth.UIDFromContext(r.Context())
+	actorEmail := auth.EmailFromContext(r.Context())
 
 	switch r.Method {
 	case http.MethodPut:

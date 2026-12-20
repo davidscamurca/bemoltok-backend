@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"cloud.google.com/go/firestore"
+
+	"github.com/bemol/bmltok-api/internal/auth"
 )
 
 const (
@@ -76,7 +78,7 @@ func (srv *Server) handleFeed(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 405, map[string]string{"error": "method not allowed"})
 		return
 	}
-	uid, ok := uidFromContext(r.Context())
+	uid, ok := auth.UIDFromContext(r.Context())
 	if !ok {
 		writeJSON(w, 401, map[string]string{"error": "authentication required"})
 		return

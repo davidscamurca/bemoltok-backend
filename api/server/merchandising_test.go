@@ -165,7 +165,7 @@ func TestMerchandisingAdminHandlersAndPreview(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/admin/merchandising/rules", bytes.NewReader(body))
 	req.Header.Set("X-Admin-Token", "secret-admin")
 	rr := httptest.NewRecorder()
-	srv.requireAdmin(srv.handleAdminMerchandisingRules)(rr, req)
+	srv.authService().RequireAdmin(srv.handleAdminMerchandisingRules)(rr, req)
 	if rr.Code != http.StatusCreated {
 		t.Fatalf("expected 201, got %d: %s", rr.Code, rr.Body.String())
 	}
@@ -174,7 +174,7 @@ func TestMerchandisingAdminHandlersAndPreview(t *testing.T) {
 	req = httptest.NewRequest(http.MethodGet, "/admin/merchandising/rules", nil)
 	req.Header.Set("X-Admin-Token", "secret-admin")
 	rr = httptest.NewRecorder()
-	srv.requireAdmin(srv.handleAdminMerchandisingRules)(rr, req)
+	srv.authService().RequireAdmin(srv.handleAdminMerchandisingRules)(rr, req)
 	if rr.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d", rr.Code)
 	}
@@ -193,7 +193,7 @@ func TestMerchandisingAdminHandlersAndPreview(t *testing.T) {
 	req = httptest.NewRequest(http.MethodPost, "/admin/merchandising/preview", bytes.NewReader(prevBody))
 	req.Header.Set("X-Admin-Token", "secret-admin")
 	rr = httptest.NewRecorder()
-	srv.requireAdmin(srv.handleAdminMerchandisingPreview)(rr, req)
+	srv.authService().RequireAdmin(srv.handleAdminMerchandisingPreview)(rr, req)
 	if rr.Code != http.StatusOK {
 		t.Fatalf("expected 200 on preview, got %d: %s", rr.Code, rr.Body.String())
 	}
@@ -211,7 +211,7 @@ func TestMerchandisingAdminHandlersAndPreview(t *testing.T) {
 	req = httptest.NewRequest(http.MethodDelete, "/admin/merchandising/rules/rule_sams", nil)
 	req.Header.Set("X-Admin-Token", "secret-admin")
 	rr = httptest.NewRecorder()
-	srv.requireAdmin(srv.handleAdminMerchandisingRulesSub)(rr, req)
+	srv.authService().RequireAdmin(srv.handleAdminMerchandisingRulesSub)(rr, req)
 	if rr.Code != http.StatusOK {
 		t.Fatalf("expected 200 on delete, got %d", rr.Code)
 	}

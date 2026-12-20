@@ -12,6 +12,8 @@ import (
 	"google.golang.org/api/iterator"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
+	"github.com/bemol/bmltok-api/internal/auth"
 )
 
 const (
@@ -155,7 +157,7 @@ func (srv *Server) handlePostComments(w http.ResponseWriter, r *http.Request, po
 			writeJSON(w, 400, map[string]string{"error": "invalid text"})
 			return
 		}
-		c, err := srv.createPostComment(ctx, uid, emailFromContext(r.Context()), postID, strings.TrimSpace(req.ParentID), text)
+		c, err := srv.createPostComment(ctx, uid, auth.EmailFromContext(r.Context()), postID, strings.TrimSpace(req.ParentID), text)
 		if err != nil {
 			code, msg := mapCommentStoreError(err)
 			if strings.Contains(msg, "parent") {

@@ -11,6 +11,8 @@ import (
 	"cloud.google.com/go/firestore"
 	"github.com/google/uuid"
 	"google.golang.org/api/iterator"
+
+	"github.com/bemol/bmltok-api/internal/auth"
 )
 
 // bemolCategoryNames maps Bemol numeric department codes (stored in product_meta.json)
@@ -103,7 +105,7 @@ func (srv *Server) handleUpdateProfile(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 503, map[string]string{"error": "auth not configured"})
 		return
 	}
-	uid, ok := uidFromContext(r.Context())
+	uid, ok := auth.UIDFromContext(r.Context())
 	if !ok {
 		writeJSON(w, 401, map[string]string{"error": "authentication required"})
 		return
@@ -157,7 +159,7 @@ func (srv *Server) handleAvatarUploadURL(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, 405, map[string]string{"error": "method not allowed"})
 		return
 	}
-	uid, ok := uidFromContext(r.Context())
+	uid, ok := auth.UIDFromContext(r.Context())
 	if !ok {
 		writeJSON(w, 401, map[string]string{"error": "authentication required"})
 		return

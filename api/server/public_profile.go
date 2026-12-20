@@ -8,6 +8,8 @@ import (
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
+	"github.com/bemol/bmltok-api/internal/auth"
 )
 
 // PublicUserProfile is the public projection of a user's identity and activity
@@ -151,7 +153,7 @@ func (srv *Server) listUserPosts(w http.ResponseWriter, r *http.Request, targetU
 	}
 	sort.Slice(posts, func(i, j int) bool { return posts[i].CreatedAt.After(posts[j].CreatedAt) })
 
-	callerUID, _ := uidFromContext(ctx)
+	callerUID, _ := auth.UIDFromContext(ctx)
 
 	views := make([]postView, 0, len(posts))
 	for _, p := range posts {

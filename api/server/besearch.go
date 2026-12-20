@@ -14,6 +14,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/bemol/bmltok-api/internal/auth"
+	"github.com/bemol/bmltok-api/internal/httpx"
 )
 
 const (
@@ -340,9 +343,9 @@ func (srv *Server) handleBesearchProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	uid, _ := uidFromContext(r.Context())
+	uid, _ := auth.UIDFromContext(r.Context())
 	if uid == "" {
-		uid = clientIP(r)
+		uid = httpx.ClientIP(r)
 	}
 	if !srv.besearch.allowRate(rateBucket+":"+uid, rateLimit) {
 		w.Header().Set("Retry-After", "60")

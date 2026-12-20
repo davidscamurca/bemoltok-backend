@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"encoding/binary"
 	"encoding/json"
 	"math"
@@ -13,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/bemol/bmltok-api/internal/auth"
 )
 
 func writeFloat32Bin(t *testing.T, path string, vals []float32) {
@@ -90,7 +91,7 @@ func newDegradedContractServer(t *testing.T, authRequired bool) *Server {
 		artifactsDir:    dir,
 		productStats:    make(map[string]ProductStats),
 		clientIDCache:   make(map[string]string),
-		authRequired:    authRequired,
+		auth:            auth.NewService(nil, nil, nil, auth.Config{AuthRequired: authRequired, AdminToken: "test-admin-secret"}),
 		adminToken:      "test-admin-secret",
 		filterVtexStock: true,
 		profiles:        NewUserProfileStore(nil, defaultMaxCachedUsers),
@@ -309,7 +310,8 @@ func TestRoutesContractAuthRequiredAndBesearchWhitelist(t *testing.T) {
 	}
 
 	// Non-whitelisted BeSearch path must return 404 when invoked with identity.
-	srv.authRequired = false
+	srv.auth = auth.NewService(nil, nil, nil, auth.Config{AuthRequired: false, AdminToken: "test-admin-secret"})
+	mux = srv.routes()
 	req = httptest.NewRequest(http.MethodPost, "/besearch/v1/reindexar", nil)
 	rec = httptest.NewRecorder()
 	mux.ServeHTTP(rec, req)
@@ -360,7 +362,7 @@ func TestRoutesContractDecodeJSONBodyAndHealthStatsAge(t *testing.T) {
 
 	// Ensure handleAvatarUploadURL returns 503 media storage not configured when uid present and ugc == nil.
 	req = httptest.NewRequest(http.MethodPost, "/me/avatar-upload-url", strings.NewReader(`{"content_type":"image/png"}`))
-	req = req.WithContext(context.WithValue(req.Context(), uidKey, "u1"))
+	req = req.WithContext(auth.WithIdentity(req.Context(), "u1", ""))
 	rec = httptest.NewRecorder()
 	srv.handleAvatarUploadURL(rec, req)
 	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "media storage not configured") {
