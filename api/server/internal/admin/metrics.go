@@ -1,4 +1,4 @@
-package main
+package admin
 
 import (
 	"log"
@@ -11,9 +11,8 @@ import (
 
 	"github.com/bemol/bmltok-api/internal/catalog"
 	"github.com/bemol/bmltok-api/internal/events"
+	"github.com/bemol/bmltok-api/internal/httpx"
 )
-
-// ── Admin Pilot Quantitative Metrics ──────────────────────────────────────────
 
 type pilotTopProduct struct {
 	ProductID       string  `json:"product_id"`
@@ -27,25 +26,26 @@ type pilotTopProduct struct {
 }
 
 type pilotMetricsResponse struct {
-	SampledEvents     int               `json:"sampled_events"`
-	UniqueUsers       int               `json:"unique_users"`
-	UniqueCategories  int               `json:"unique_categories"`
-	Impressions       int64             `json:"impressions"`
-	Likes             int64             `json:"likes"`
-	Bookmarks         int64             `json:"bookmarks"`
-	Clickouts         int64             `json:"clickouts"`
-	Skips             int64             `json:"skips"`
-	Dwells            int64             `json:"dwells"`
-	ClickoutCTR       float64           `json:"clickout_ctr"`
-	EngagementRate    float64           `json:"engagement_rate"`
-	SkipRate          float64           `json:"skip_rate"`
-	TopProducts       []pilotTopProduct `json:"top_products"`
-	GeneratedAt       time.Time         `json:"generated_at"`
+	SampledEvents    int               `json:"sampled_events"`
+	UniqueUsers      int               `json:"unique_users"`
+	UniqueCategories int               `json:"unique_categories"`
+	Impressions      int64             `json:"impressions"`
+	Likes            int64             `json:"likes"`
+	Bookmarks        int64             `json:"bookmarks"`
+	Clickouts        int64             `json:"clickouts"`
+	Skips            int64             `json:"skips"`
+	Dwells           int64             `json:"dwells"`
+	ClickoutCTR      float64           `json:"clickout_ctr"`
+	EngagementRate   float64           `json:"engagement_rate"`
+	SkipRate         float64           `json:"skip_rate"`
+	TopProducts      []pilotTopProduct `json:"top_products"`
+	GeneratedAt      time.Time         `json:"generated_at"`
 }
 
-func (srv *Server) handleAdminPilotMetrics(w http.ResponseWriter, r *http.Request) {
+// HandlePilotMetrics serves GET /admin/metrics/pilot.
+func (h *Handler) HandlePilotMetrics(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
-		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		httpx.WriteJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 		return
 	}
 
@@ -54,13 +54,13 @@ func (srv *Server) handleAdminPilotMetrics(w http.ResponseWriter, r *http.Reques
 		GeneratedAt: time.Now().UTC(),
 	}
 
-	if srv.fb == nil || srv.fb.Firestore == nil {
-		writeJSON(w, http.StatusOK, resp)
+	if h.fs == nil {
+		httpx.WriteJSON(w, http.StatusOK, resp)
 		return
 	}
 
 	const maxScan = 2000
-	iter := srv.fb.Firestore.Collection(events.EventsCollection).
+	iter := h.fs.Collection(events.EventsCollection).
 		OrderBy("received_at", firestore.Desc).
 		Limit(maxScan).
 		Documents(r.Context())
@@ -155,7 +155,7 @@ func (srv *Server) handleAdminPilotMetrics(w http.ResponseWriter, r *http.Reques
 		resp.SkipRate = float64(resp.Skips) / float64(denom)
 	}
 
-	idx := srv.getIndex()
+	idx := h.getIndex()
 
 	tops := make([]pilotTopProduct, 0, len(perProd))
 	for pid, pa := range perProd {
@@ -199,5 +199,5 @@ func (srv *Server) handleAdminPilotMetrics(w http.ResponseWriter, r *http.Reques
 	}
 	resp.TopProducts = tops
 
-	writeJSON(w, http.StatusOK, resp)
+	httpx.WriteJSON(w, http.StatusOK, resp)
 }

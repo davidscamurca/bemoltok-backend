@@ -2,68 +2,31 @@ package main
 
 import (
 	"context"
-	"crypto/subtle"
 	"errors"
 	"log"
 	"net/http"
 	"os"
 	"os/signal"
-	"strconv"
 	"syscall"
 	"time"
 
+	"cloud.google.com/go/firestore"
+
+	"github.com/bemol/bmltok-api/internal/admin"
 	"github.com/bemol/bmltok-api/internal/auth"
 	"github.com/bemol/bmltok-api/internal/besearch"
 	"github.com/bemol/bmltok-api/internal/catalog"
+	"github.com/bemol/bmltok-api/internal/events"
+	"github.com/bemol/bmltok-api/internal/feed"
 	"github.com/bemol/bmltok-api/internal/httpx"
 	"github.com/bemol/bmltok-api/internal/media"
 	"github.com/bemol/bmltok-api/internal/merchandising"
 	"github.com/bemol/bmltok-api/internal/profile"
-	"cloud.google.com/go/firestore"
-	"github.com/bemol/bmltok-api/internal/social"
-	"github.com/bemol/bmltok-api/internal/events"
 	"github.com/bemol/bmltok-api/internal/ranker"
-	"github.com/bemol/bmltok-api/internal/feed"
-)
-
-// ── Constants ─────────────────────────────────────────────────────────────────
-
-const (
-	ucbC             = float32(0.5)
-	ucbGamma         = float32(0.2) // weight of UCB boost in final score
-	ucbWarmThreshold = int64(50)    // products with >= 50 impressions are "warm"
-	statsRefreshRate = 5 * time.Minute
-	defaultK         = 10
-	maxK             = 200
-
-	maxRequestBody    = httpx.MaxRequestBody // 1 MiB cap on any request body
+	"github.com/bemol/bmltok-api/internal/social"
 )
 
 // ── Types ─────────────────────────────────────────────────────────────────────
-
-// Recommendation is one item in the ranked feed returned to the Flutter app.
-type Recommendation struct {
-	Rank       int      `json:"rank"`
-	ProductID  string   `json:"product_id"`
-	Name       string   `json:"name"`
-	Score      float64  `json:"score"`
-	Price      *float64 `json:"price,omitempty"`
-	Category   string   `json:"category,omitempty"`
-	IsNew      bool     `json:"is_new"`
-	Propensity float64  `json:"propensity"`
-}
-
-type RecommendResponse struct {
-	ClientID        string           `json:"client_id"`
-	Recommendations []Recommendation `json:"recommendations"`
-	LatencyMs       float64          `json:"latency_ms"`
-}
-
-type SimilarResponse struct {
-	ProductID string           `json:"product_id"`
-	Similar   []Recommendation `json:"similar"`
-	LatencyMs float64          `json:"latency_ms"`
-}
 
 // HealthResponse is intentionally minimal for a public endpoint: it omits the
 // client/product counts and directory size to avoid leaking the base size.
@@ -72,8 +35,6 @@ type HealthResponse struct {
 	StatsAge           string `json:"stats_age,omitempty"`
 	FirestoreConnected bool   `json:"firestore_connected"`
 }
-
-// ── Event ingestion types ─────────────────────────────────────────────────────
 
 // ── Server ────────────────────────────────────────────────────────────────────
 
@@ -189,21 +150,10 @@ func (srv *Server) getIndex() *catalog.Index {
 	return srv.indexStore.Get()
 }
 
-func writeJSON(w http.ResponseWriter, status int, v interface{}) {
-	httpx.WriteJSON(w, status, v)
-}
-
-// decodeJSONBody caps the request body at maxRequestBody and decodes it into dst.
-// On failure it writes the error response (413 when the body exceeded the cap,
-// 400 otherwise) and returns false, so callers just `if !decodeJSONBody(...) { return }`.
-func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst interface{}) bool {
-	return httpx.DecodeJSONBody(w, r, dst)
-}
-
 // ── Handlers ──────────────────────────────────────────────────────────────────
 
 func (srv *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, 200, HealthResponse{
+	httpx.WriteJSON(w, 200, HealthResponse{
 		Status:             "ok",
 		StatsAge:           srv.rankerEngine().StatsAge(),
 		FirestoreConnected: srv.fb != nil,
@@ -215,53 +165,6 @@ func (srv *Server) authService() *auth.Service {
 		return srv.auth
 	}
 	return auth.NewService(nil, nil, nil, auth.Config{AdminToken: srv.adminToken})
-}
-
-// handleAdminReload hot-swaps the embedding index without restarting the server.
-// After loading, UCB scores are recomputed against the new product list using
-// the current in-memory stats.
-func (srv *Server) handleAdminReload(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeJSON(w, 405, map[string]string{"error": "method not allowed"})
-		return
-	}
-	// Guard: the endpoint is disabled unless ADMIN_TOKEN is configured, and the
-	// caller must present it via X-Admin-Token. Constant-time compare avoids
-	// leaking the token via timing.
-	if srv.adminToken == "" {
-		writeJSON(w, 503, map[string]string{"error": "admin endpoint disabled"})
-		return
-	}
-	if subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Admin-Token")), []byte(srv.adminToken)) != 1 {
-		writeJSON(w, 401, map[string]string{"error": "unauthorized"})
-		return
-	}
-	log.Printf("Admin reload requested")
-	t0 := time.Now()
-
-	newIdx, err := catalog.LoadIndex(srv.artifactsDir)
-	if err != nil {
-		writeJSON(w, 500, map[string]string{"error": "reload failed: " + err.Error()})
-		return
-	}
-
-	srv.indexStore.Swap(newIdx)
-	srv.rankerEngine().RebuildUCB(newIdx)
-
-	if srv.merch != nil {
-		srv.merch.BuildIndexes(newIdx)
-	}
-
-	elapsed := time.Since(t0)
-	log.Printf("Admin reload complete in %v: %d clients, %d products",
-		elapsed, len(newIdx.ClientIDs), len(newIdx.ProductIDs))
-
-	writeJSON(w, 200, map[string]string{
-		"status":   "ok",
-		"elapsed":  elapsed.String(),
-		"clients":  strconv.Itoa(len(newIdx.ClientIDs)),
-		"products": strconv.Itoa(len(newIdx.ProductIDs)),
-	})
 }
 
 // ── Main ──────────────────────────────────────────────────────────────────────
@@ -441,6 +344,23 @@ func (srv *Server) routes() *http.ServeMux {
 	mux.HandleFunc("/health", srv.handleHealth)
 	rankerEng := srv.rankerEngine()
 	cfgStore := srv.configStore()
+	var fsClient *firestore.Client
+	if srv.fb != nil {
+		fsClient = srv.fb.Firestore
+	}
+	adminHandler := admin.NewHandler(
+		fsClient,
+		srv.artifactsDir,
+		srv.adminToken,
+		srv.indexStore,
+		srv.vtex,
+		srv.filterVtexStock,
+		srv.besearch,
+		srv.profiles,
+		rankerEng,
+		cfgStore,
+		srv.merch,
+	)
 	mux.HandleFunc("/similar/", rankerEng.HandleSimilar)
 	evSvc := srv.eventsService()
 	mux.HandleFunc("/trends", evSvc.HandleTrends)
@@ -449,26 +369,26 @@ func (srv *Server) routes() *http.ServeMux {
 	mux.HandleFunc("/auth/verify-code", authSvc.HandleVerifyCode)
 	mux.HandleFunc("/admin/auth/request-code", authSvc.HandleAdminRequestCode)
 	mux.HandleFunc("/admin/auth/verify-code", authSvc.HandleAdminVerifyCode)
-	mux.HandleFunc("/admin/reload", srv.handleAdminReload)
+	mux.HandleFunc("/admin/reload", adminHandler.HandleReload)
 
 	// Public / Client configuration endpoints.
 	mux.HandleFunc("/config/weights", cfgStore.HandleConfigWeights)
 	mux.HandleFunc("/config/recommender", cfgStore.HandleConfigRecommender)
 
 	// Admin remote config & audit endpoints (protected by RequireAdmin).
-	mux.HandleFunc("/admin/recommender/configs", authSvc.RequireAdmin(srv.handleAdminRecommenderConfigs))
-	mux.HandleFunc("/admin/recommender/configs/", authSvc.RequireAdmin(srv.handleAdminRecommenderConfigsSub))
-	mux.HandleFunc("/admin/recommender/audit", authSvc.RequireAdmin(srv.handleAdminRecommenderAudit))
-	mux.HandleFunc("/admin/weights/configs", authSvc.RequireAdmin(srv.handleAdminWeightsConfigs))
-	mux.HandleFunc("/admin/weights/configs/", authSvc.RequireAdmin(srv.handleAdminWeightsConfigsSub))
-	mux.HandleFunc("/admin/merchandising/rules", authSvc.RequireAdmin(srv.handleAdminMerchandisingRules))
-	mux.HandleFunc("/admin/merchandising/rules/", authSvc.RequireAdmin(srv.handleAdminMerchandisingRulesSub))
-	mux.HandleFunc("/admin/merchandising/preview", authSvc.RequireAdmin(srv.handleAdminMerchandisingPreview))
-	mux.HandleFunc("/admin/metrics/pilot", authSvc.RequireAdmin(srv.handleAdminPilotMetrics))
-	mux.HandleFunc("/admin/mock-posts", authSvc.RequireAdmin(srv.handleAdminMockPosts))
-	mux.HandleFunc("/admin/mock-posts/", authSvc.RequireAdmin(srv.handleAdminMockPostsSub))
-	mux.HandleFunc("/admin/diagnostics/integrations", authSvc.RequireAdmin(srv.handleAdminDiagnosticsIntegrations))
-	mux.HandleFunc("/admin/diagnostics/besearch-probe", authSvc.RequireAdmin(srv.handleAdminBesearchProbe))
+	mux.HandleFunc("/admin/recommender/configs", authSvc.RequireAdmin(adminHandler.HandleRecommenderConfigs))
+	mux.HandleFunc("/admin/recommender/configs/", authSvc.RequireAdmin(adminHandler.HandleRecommenderConfigsSub))
+	mux.HandleFunc("/admin/recommender/audit", authSvc.RequireAdmin(adminHandler.HandleRecommenderAudit))
+	mux.HandleFunc("/admin/weights/configs", authSvc.RequireAdmin(adminHandler.HandleWeightsConfigs))
+	mux.HandleFunc("/admin/weights/configs/", authSvc.RequireAdmin(adminHandler.HandleWeightsConfigsSub))
+	mux.HandleFunc("/admin/merchandising/rules", authSvc.RequireAdmin(adminHandler.HandleMerchandisingRules))
+	mux.HandleFunc("/admin/merchandising/rules/", authSvc.RequireAdmin(adminHandler.HandleMerchandisingRulesSub))
+	mux.HandleFunc("/admin/merchandising/preview", authSvc.RequireAdmin(adminHandler.HandleMerchandisingPreview))
+	mux.HandleFunc("/admin/metrics/pilot", authSvc.RequireAdmin(adminHandler.HandlePilotMetrics))
+	mux.HandleFunc("/admin/mock-posts", authSvc.RequireAdmin(adminHandler.HandleMockPosts))
+	mux.HandleFunc("/admin/mock-posts/", authSvc.RequireAdmin(adminHandler.HandleMockPostsSub))
+	mux.HandleFunc("/admin/diagnostics/integrations", authSvc.RequireAdmin(adminHandler.HandleDiagnosticsIntegrations))
+	mux.HandleFunc("/admin/diagnostics/besearch-probe", authSvc.RequireAdmin(adminHandler.HandleBesearchProbe))
 
 	// Identity-aware routes. authSvc.Middleware verifies a Bearer token when present
 	// and, while authRequired=false, lets legacy (X-User-Id / path) requests pass.

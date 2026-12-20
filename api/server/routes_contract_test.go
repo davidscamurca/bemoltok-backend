@@ -16,9 +16,10 @@ import (
 	"github.com/bemol/bmltok-api/internal/auth"
 	"github.com/bemol/bmltok-api/internal/besearch"
 	"github.com/bemol/bmltok-api/internal/catalog"
+	"github.com/bemol/bmltok-api/internal/events"
+	"github.com/bemol/bmltok-api/internal/httpx"
 	"github.com/bemol/bmltok-api/internal/merchandising"
 	"github.com/bemol/bmltok-api/internal/profile"
-	"github.com/bemol/bmltok-api/internal/events"
 	"github.com/bemol/bmltok-api/internal/ranker"
 )
 
@@ -327,7 +328,7 @@ func TestRoutesContractDecodeJSONBodyAndHealthStatsAge(t *testing.T) {
 	var dst map[string]string
 	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader("{bad"))
 	rec := httptest.NewRecorder()
-	if decodeJSONBody(rec, req, &dst) {
+	if httpx.DecodeJSONBody(rec, req, &dst) {
 		t.Fatal("expected malformed JSON to fail")
 	}
 	if rec.Code != http.StatusBadRequest {
@@ -335,10 +336,10 @@ func TestRoutesContractDecodeJSONBodyAndHealthStatsAge(t *testing.T) {
 	}
 
 	// Oversized body (> 1 MiB) -> 413
-	huge := `{"x":"` + strings.Repeat("a", maxRequestBody+10) + `"}`
+	huge := `{"x":"` + strings.Repeat("a", httpx.MaxRequestBody+10) + `"}`
 	req = httptest.NewRequest(http.MethodPost, "/", strings.NewReader(huge))
 	rec = httptest.NewRecorder()
-	if decodeJSONBody(rec, req, &dst) {
+	if httpx.DecodeJSONBody(rec, req, &dst) {
 		t.Fatal("expected oversized JSON to fail")
 	}
 	if rec.Code != http.StatusRequestEntityTooLarge {

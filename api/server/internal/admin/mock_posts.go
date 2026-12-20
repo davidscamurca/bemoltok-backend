@@ -1,4 +1,4 @@
-package main
+package admin
 
 import (
 	"context"
@@ -9,7 +9,9 @@ import (
 	"time"
 
 	"cloud.google.com/go/firestore"
+
 	"github.com/bemol/bmltok-api/internal/catalog"
+	"github.com/bemol/bmltok-api/internal/httpx"
 	"github.com/bemol/bmltok-api/internal/social"
 )
 
@@ -50,58 +52,47 @@ type mockPostsResponse struct {
 	Posts     []mockPostSummary `json:"posts"`
 }
 
-func (srv *Server) mockPostsFS() *firestore.Client {
-	if srv.fb != nil && srv.fb.Firestore != nil {
-		return srv.fb.Firestore
-	}
-	return nil
-}
-
-// GET /admin/mock-posts        -> lists mock posts and counts
-// DELETE /admin/mock-posts     -> permanently deletes all is_mock=true posts
-func (srv *Server) handleAdminMockPosts(w http.ResponseWriter, r *http.Request) {
-	fs := srv.mockPostsFS()
-	if fs == nil {
-		writeJSON(w, 503, map[string]string{"error": "firestore not configured"})
+// HandleMockPosts handles GET (list) and DELETE (delete all is_mock=true posts).
+func (h *Handler) HandleMockPosts(w http.ResponseWriter, r *http.Request) {
+	if h.fs == nil {
+		httpx.WriteJSON(w, 503, map[string]string{"error": "firestore not configured"})
 		return
 	}
 	ctx := r.Context()
 
 	switch r.Method {
 	case http.MethodGet:
-		resp, err := srv.loadMockPostsSummary(ctx, fs)
+		resp, err := h.loadMockPostsSummary(ctx, h.fs)
 		if err != nil {
-			writeJSON(w, 500, map[string]string{"error": "could not list mock posts: " + err.Error()})
+			httpx.WriteJSON(w, 500, map[string]string{"error": "could not list mock posts: " + err.Error()})
 			return
 		}
-		writeJSON(w, 200, resp)
+		httpx.WriteJSON(w, 200, resp)
 
 	case http.MethodDelete:
-		deleted, err := deleteAllMockPosts(ctx, fs)
+		deleted, err := deleteAllMockPosts(ctx, h.fs)
 		if err != nil {
-			writeJSON(w, 500, map[string]string{"error": "could not delete mock posts: " + err.Error()})
+			httpx.WriteJSON(w, 500, map[string]string{"error": "could not delete mock posts: " + err.Error()})
 			return
 		}
-		writeJSON(w, 200, map[string]interface{}{
+		httpx.WriteJSON(w, 200, map[string]interface{}{
 			"status":  "deleted",
 			"deleted": deleted,
 		})
 
 	default:
-		writeJSON(w, 405, map[string]string{"error": "method not allowed"})
+		httpx.WriteJSON(w, 405, map[string]string{"error": "method not allowed"})
 	}
 }
 
-// POST /admin/mock-posts/seed   -> creates/refreshes 12 demo review posts using real in-stock VTEX items
-// POST /admin/mock-posts/toggle -> hides or republishes all is_mock=true posts without deleting them
-func (srv *Server) handleAdminMockPostsSub(w http.ResponseWriter, r *http.Request) {
+// HandleMockPostsSub handles POST /admin/mock-posts/seed and /admin/mock-posts/toggle.
+func (h *Handler) HandleMockPostsSub(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		writeJSON(w, 405, map[string]string{"error": "method not allowed"})
+		httpx.WriteJSON(w, 405, map[string]string{"error": "method not allowed"})
 		return
 	}
-	fs := srv.mockPostsFS()
-	if fs == nil {
-		writeJSON(w, 503, map[string]string{"error": "firestore not configured"})
+	if h.fs == nil {
+		httpx.WriteJSON(w, 503, map[string]string{"error": "firestore not configured"})
 		return
 	}
 
@@ -114,53 +105,53 @@ func (srv *Server) handleAdminMockPostsSub(w http.ResponseWriter, r *http.Reques
 		var req struct {
 			Count int `json:"count"`
 		}
-		if r.ContentLength > 0 && decodeJSONBody(w, r, &req) {
+		if r.ContentLength > 0 && httpx.DecodeJSONBody(w, r, &req) {
 			if req.Count >= 1 && req.Count <= 24 {
 				count = req.Count
 			}
 		}
-		created, err := srv.seedMockPosts(ctx, fs, count)
+		created, err := h.seedMockPosts(ctx, h.fs, count)
 		if err != nil {
-			writeJSON(w, 500, map[string]string{"error": "seed failed: " + err.Error()})
+			httpx.WriteJSON(w, 500, map[string]string{"error": "seed failed: " + err.Error()})
 			return
 		}
-		resp, err := srv.loadMockPostsSummary(ctx, fs)
+		resp, err := h.loadMockPostsSummary(ctx, h.fs)
 		if err != nil {
-			writeJSON(w, 200, map[string]interface{}{"status": "seeded", "created": created})
+			httpx.WriteJSON(w, 200, map[string]interface{}{"status": "seeded", "created": created})
 			return
 		}
-		writeJSON(w, 201, resp)
+		httpx.WriteJSON(w, 201, resp)
 
 	case "toggle":
 		var req struct {
 			Visible *bool `json:"visible"`
 		}
 		if r.ContentLength > 0 {
-			if !decodeJSONBody(w, r, &req) {
+			if !httpx.DecodeJSONBody(w, r, &req) {
 				return
 			}
 		}
-		updated, newStatus, err := toggleMockPostsVisibility(ctx, fs, req.Visible)
+		updated, newStatus, err := toggleMockPostsVisibility(ctx, h.fs, req.Visible)
 		if err != nil {
-			writeJSON(w, 500, map[string]string{"error": "toggle failed: " + err.Error()})
+			httpx.WriteJSON(w, 500, map[string]string{"error": "toggle failed: " + err.Error()})
 			return
 		}
-		resp, err := srv.loadMockPostsSummary(ctx, fs)
+		resp, err := h.loadMockPostsSummary(ctx, h.fs)
 		if err != nil {
-			writeJSON(w, 200, map[string]interface{}{
+			httpx.WriteJSON(w, 200, map[string]interface{}{
 				"status":  newStatus,
 				"updated": updated,
 			})
 			return
 		}
-		writeJSON(w, 200, resp)
+		httpx.WriteJSON(w, 200, resp)
 
 	default:
-		writeJSON(w, 404, map[string]string{"error": "unknown mock-posts action"})
+		httpx.WriteJSON(w, 404, map[string]string{"error": "unknown mock-posts action"})
 	}
 }
 
-func (srv *Server) loadMockPostsSummary(ctx context.Context, fs *firestore.Client) (mockPostsResponse, error) {
+func (h *Handler) loadMockPostsSummary(ctx context.Context, fs *firestore.Client) (mockPostsResponse, error) {
 	docs, err := fs.Collection(social.PostsCollection).Where("is_mock", "==", true).Documents(ctx).GetAll()
 	if err != nil {
 		return mockPostsResponse{}, err
@@ -203,17 +194,17 @@ func (srv *Server) loadMockPostsSummary(ctx context.Context, fs *firestore.Clien
 	return resp, nil
 }
 
-func (srv *Server) seedMockPosts(ctx context.Context, fs *firestore.Client, target int) (int, error) {
-	if srv.vtex == nil {
+func (h *Handler) seedMockPosts(ctx context.Context, fs *firestore.Client, target int) (int, error) {
+	if h.vtex == nil {
 		return 0, fmt.Errorf("catálogo VTEX indisponível para selecionar produtos reais com estoque")
 	}
 
-	candidates := srv.selectPopularCandidateIDs(mockPostScanLimit)
+	candidates := h.selectPopularCandidateIDs(mockPostScanLimit)
 	if len(candidates) == 0 {
 		return 0, fmt.Errorf("nenhum produto encontrado no índice do recomendador")
 	}
 
-	availMap := srv.vtex.ResolveAvailabilityBatch(candidates)
+	availMap := h.vtex.ResolveAvailabilityBatch(candidates)
 	usedCat := make(map[string]int)
 	type pickedProduct struct {
 		productID string
@@ -249,7 +240,7 @@ func (srv *Server) seedMockPosts(ctx context.Context, fs *firestore.Client, targ
 			}
 			name := ""
 			cat := ""
-			if idx := srv.getIndex(); idx != nil {
+			if idx := h.getIndex(); idx != nil {
 				if meta, ok := idx.Meta[id]; ok {
 					name = meta.Name
 					cat = catalog.EffectiveProductCategory(meta.Category, meta.Name)
@@ -301,8 +292,8 @@ func (srv *Server) seedMockPosts(ctx context.Context, fs *firestore.Client, targ
 	return len(picked), nil
 }
 
-func (srv *Server) selectPopularCandidateIDs(limit int) []string {
-	idx := srv.getIndex()
+func (h *Handler) selectPopularCandidateIDs(limit int) []string {
+	idx := h.getIndex()
 	if idx == nil || len(idx.ProductIDs) == 0 {
 		return nil
 	}

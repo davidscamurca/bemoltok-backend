@@ -1,4 +1,4 @@
-package main
+package admin
 
 import (
 	"fmt"
@@ -11,28 +11,28 @@ import (
 
 	"github.com/bemol/bmltok-api/internal/auth"
 	"github.com/bemol/bmltok-api/internal/catalog"
+	"github.com/bemol/bmltok-api/internal/httpx"
 	"github.com/bemol/bmltok-api/internal/merchandising"
 	"github.com/bemol/bmltok-api/internal/ranker"
 )
 
-// ── Admin HTTP Handlers (kept temporarily until Stage 11) ─────────────────────
-
-func (srv *Server) handleAdminMerchandisingRules(w http.ResponseWriter, r *http.Request) {
+// HandleMerchandisingRules handles GET (list) and POST (create) on /admin/merchandising/rules.
+func (h *Handler) HandleMerchandisingRules(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
-		if srv.merch == nil {
-			writeJSON(w, 200, map[string]interface{}{"rules": []merchandising.MerchRuleWithStats{}})
+		if h.merch == nil {
+			httpx.WriteJSON(w, 200, map[string]interface{}{"rules": []merchandising.MerchRuleWithStats{}})
 			return
 		}
-		writeJSON(w, 200, map[string]interface{}{"rules": srv.merch.ListWithStats()})
+		httpx.WriteJSON(w, 200, map[string]interface{}{"rules": h.merch.ListWithStats()})
 
 	case http.MethodPost:
 		var rule merchandising.MerchandisingRule
-		if !decodeJSONBody(w, r, &rule) {
+		if !httpx.DecodeJSONBody(w, r, &rule) {
 			return
 		}
 		if err := merchandising.ValidateRule(&rule); err != nil {
-			writeJSON(w, 400, map[string]string{"error": err.Error()})
+			httpx.WriteJSON(w, 400, map[string]string{"error": err.Error()})
 			return
 		}
 		now := time.Now().UTC()
@@ -46,16 +46,16 @@ func (srv *Server) handleAdminMerchandisingRules(w http.ResponseWriter, r *http.
 		rule.UpdatedAt = now
 		rule.UpdatedBy = actorEmail
 
-		if srv.fb != nil && srv.fb.Firestore != nil {
-			if _, err := srv.fb.Firestore.Collection(merchandising.RulesCollection).Doc(rule.ID).Set(r.Context(), rule); err != nil {
-				writeJSON(w, 500, map[string]string{"error": "failed to save rule: " + err.Error()})
+		if h.fs != nil {
+			if _, err := h.fs.Collection(merchandising.RulesCollection).Doc(rule.ID).Set(r.Context(), rule); err != nil {
+				httpx.WriteJSON(w, 500, map[string]string{"error": "failed to save rule: " + err.Error()})
 				return
 			}
 		}
-		if srv.merch != nil {
-			srv.merch.UpsertInMemory(rule)
+		if h.merch != nil {
+			h.merch.UpsertInMemory(rule)
 		}
-		srv.logAdminAudit(r.Context(), AuditLog{
+		h.LogAudit(r.Context(), AuditLog{
 			Action:       "merch_create",
 			ConfigID:     rule.ID,
 			ActorUID:     actorUID,
@@ -63,17 +63,18 @@ func (srv *Server) handleAdminMerchandisingRules(w http.ResponseWriter, r *http.
 			Timestamp:    now,
 			ChangeReason: rule.ChangeReason,
 		})
-		writeJSON(w, 201, rule)
+		httpx.WriteJSON(w, 201, rule)
 
 	default:
-		writeJSON(w, 405, map[string]string{"error": "method not allowed"})
+		httpx.WriteJSON(w, 405, map[string]string{"error": "method not allowed"})
 	}
 }
 
-func (srv *Server) handleAdminMerchandisingRulesSub(w http.ResponseWriter, r *http.Request) {
+// HandleMerchandisingRulesSub handles PUT and DELETE on /admin/merchandising/rules/{id}.
+func (h *Handler) HandleMerchandisingRulesSub(w http.ResponseWriter, r *http.Request) {
 	id := strings.Trim(strings.TrimPrefix(r.URL.Path, "/admin/merchandising/rules/"), "/")
 	if id == "" || strings.Contains(id, "/") {
-		writeJSON(w, 400, map[string]string{"error": "invalid rule id"})
+		httpx.WriteJSON(w, 400, map[string]string{"error": "invalid rule id"})
 		return
 	}
 	now := time.Now().UTC()
@@ -83,27 +84,27 @@ func (srv *Server) handleAdminMerchandisingRulesSub(w http.ResponseWriter, r *ht
 	switch r.Method {
 	case http.MethodPut:
 		var rule merchandising.MerchandisingRule
-		if !decodeJSONBody(w, r, &rule) {
+		if !httpx.DecodeJSONBody(w, r, &rule) {
 			return
 		}
 		rule.ID = id
 		if err := merchandising.ValidateRule(&rule); err != nil {
-			writeJSON(w, 400, map[string]string{"error": err.Error()})
+			httpx.WriteJSON(w, 400, map[string]string{"error": err.Error()})
 			return
 		}
 		rule.UpdatedAt = now
 		rule.UpdatedBy = actorEmail
 
-		if srv.fb != nil && srv.fb.Firestore != nil {
-			if _, err := srv.fb.Firestore.Collection(merchandising.RulesCollection).Doc(id).Set(r.Context(), rule); err != nil {
-				writeJSON(w, 500, map[string]string{"error": "failed to update rule: " + err.Error()})
+		if h.fs != nil {
+			if _, err := h.fs.Collection(merchandising.RulesCollection).Doc(id).Set(r.Context(), rule); err != nil {
+				httpx.WriteJSON(w, 500, map[string]string{"error": "failed to update rule: " + err.Error()})
 				return
 			}
 		}
-		if srv.merch != nil {
-			srv.merch.UpsertInMemory(rule)
+		if h.merch != nil {
+			h.merch.UpsertInMemory(rule)
 		}
-		srv.logAdminAudit(r.Context(), AuditLog{
+		h.LogAudit(r.Context(), AuditLog{
 			Action:       "merch_update",
 			ConfigID:     id,
 			ActorUID:     actorUID,
@@ -111,37 +112,37 @@ func (srv *Server) handleAdminMerchandisingRulesSub(w http.ResponseWriter, r *ht
 			Timestamp:    now,
 			ChangeReason: rule.ChangeReason,
 		})
-		writeJSON(w, 200, rule)
+		httpx.WriteJSON(w, 200, rule)
 
 	case http.MethodDelete:
-		if srv.fb != nil && srv.fb.Firestore != nil {
-			if _, err := srv.fb.Firestore.Collection(merchandising.RulesCollection).Doc(id).Delete(r.Context()); err != nil && status.Code(err) != codes.NotFound {
-				writeJSON(w, 500, map[string]string{"error": "failed to delete rule: " + err.Error()})
+		if h.fs != nil {
+			if _, err := h.fs.Collection(merchandising.RulesCollection).Doc(id).Delete(r.Context()); err != nil && status.Code(err) != codes.NotFound {
+				httpx.WriteJSON(w, 500, map[string]string{"error": "failed to delete rule: " + err.Error()})
 				return
 			}
 		}
-		if srv.merch != nil {
-			srv.merch.DeleteInMemory(id)
+		if h.merch != nil {
+			h.merch.DeleteInMemory(id)
 		}
-		srv.logAdminAudit(r.Context(), AuditLog{
+		h.LogAudit(r.Context(), AuditLog{
 			Action:     "merch_delete",
 			ConfigID:   id,
 			ActorUID:   actorUID,
 			ActorEmail: actorEmail,
 			Timestamp:  now,
 		})
-		writeJSON(w, 200, map[string]string{"status": "deleted", "id": id})
+		httpx.WriteJSON(w, 200, map[string]string{"status": "deleted", "id": id})
 
 	default:
-		writeJSON(w, 405, map[string]string{"error": "method not allowed"})
+		httpx.WriteJSON(w, 405, map[string]string{"error": "method not allowed"})
 	}
 }
 
 type merchPreviewRequest struct {
-	ClientID       string                `json:"client_id"`
-	K              int                   `json:"k"`
+	ClientID       string                           `json:"client_id"`
+	K              int                              `json:"k"`
 	Rule           *merchandising.MerchandisingRule `json:"rule,omitempty"`
-	Recommendation *ranker.RecommenderParams `json:"recommendation,omitempty"`
+	Recommendation *ranker.RecommenderParams        `json:"recommendation,omitempty"`
 }
 
 type merchPreviewItem struct {
@@ -159,13 +160,14 @@ type merchPreviewItem struct {
 	SlotType      string  `json:"slot_type,omitempty"`
 }
 
-func (srv *Server) handleAdminMerchandisingPreview(w http.ResponseWriter, r *http.Request) {
+// HandleMerchandisingPreview serves POST /admin/merchandising/preview.
+func (h *Handler) HandleMerchandisingPreview(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		writeJSON(w, 405, map[string]string{"error": "method not allowed"})
+		httpx.WriteJSON(w, 405, map[string]string{"error": "method not allowed"})
 		return
 	}
 	var req merchPreviewRequest
-	if !decodeJSONBody(w, r, &req) {
+	if !httpx.DecodeJSONBody(w, r, &req) {
 		return
 	}
 	req.ClientID = strings.TrimSpace(req.ClientID)
@@ -173,9 +175,9 @@ func (srv *Server) handleAdminMerchandisingPreview(w http.ResponseWriter, r *htt
 		req.K = 10
 	}
 
-	idx := srv.getIndex()
+	idx := h.getIndex()
 	if idx == nil {
-		writeJSON(w, 503, map[string]string{"error": "index not loaded"})
+		httpx.WriteJSON(w, 503, map[string]string{"error": "index not loaded"})
 		return
 	}
 
@@ -185,7 +187,7 @@ func (srv *Server) handleAdminMerchandisingPreview(w http.ResponseWriter, r *htt
 
 	if req.Rule != nil {
 		if err := merchandising.ValidateRule(req.Rule); err != nil {
-			writeJSON(w, 400, map[string]string{"error": err.Error()})
+			httpx.WriteJSON(w, 400, map[string]string{"error": err.Error()})
 			return
 		}
 		tmp := merchandising.NewEngine(idx)
@@ -203,8 +205,8 @@ func (srv *Server) handleAdminMerchandisingPreview(w http.ResponseWriter, r *htt
 				break
 			}
 		}
-	} else if req.Recommendation == nil && srv.merch != nil {
-		snap := srv.merch.Snapshot()
+	} else if req.Recommendation == nil && h.merch != nil {
+		snap := h.merch.Snapshot()
 		simMerch = &snap
 	}
 
@@ -227,21 +229,21 @@ func (srv *Server) handleAdminMerchandisingPreview(w http.ResponseWriter, r *htt
 	if baseLimit < 50 {
 		baseLimit = 50
 	}
-	baselineAll, err := srv.rankerEngine().RecommendV2WithOverrides(r.Context(), "", req.ClientID, ranker.RankOptions{
+	baselineAll, err := h.ranker.RecommendV2WithOverrides(r.Context(), "", req.ClientID, ranker.RankOptions{
 		Limit: baseLimit,
 		Now:   now,
 	}, nil, baseMerch)
 	if err != nil {
-		writeJSON(w, 500, map[string]string{"error": err.Error()})
+		httpx.WriteJSON(w, 500, map[string]string{"error": err.Error()})
 		return
 	}
 
-	simAll, err := srv.rankerEngine().RecommendV2WithOverrides(r.Context(), "", req.ClientID, ranker.RankOptions{
+	simAll, err := h.ranker.RecommendV2WithOverrides(r.Context(), "", req.ClientID, ranker.RankOptions{
 		Limit: req.K,
 		Now:   now,
 	}, req.Recommendation, simMerch)
 	if err != nil {
-		writeJSON(w, 500, map[string]string{"error": err.Error()})
+		httpx.WriteJSON(w, 500, map[string]string{"error": err.Error()})
 		return
 	}
 
@@ -299,5 +301,5 @@ func (srv *Server) handleAdminMerchandisingPreview(w http.ResponseWriter, r *htt
 	if matchedCount >= 0 {
 		resp["matched_count"] = matchedCount
 	}
-	writeJSON(w, 200, resp)
+	httpx.WriteJSON(w, 200, resp)
 }
