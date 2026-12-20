@@ -44,3 +44,4 @@ __pycache__/
 __MACOSX/
 Thumbs.db
 api/server/bmltok-api
+api/tools/hashdir/hashdir
