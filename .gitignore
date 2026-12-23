@@ -43,3 +43,10 @@ __pycache__/
 .DS_Store
 __MACOSX/
 Thumbs.db
+api/server/bmltok-api
+api/tools/hashdir/hashdir
+
+# Admin web panel
+admin/node_modules/
+admin/dist/
+admin/dist-ssr/

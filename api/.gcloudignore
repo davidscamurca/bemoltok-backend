@@ -6,3 +6,5 @@ artifacts/
 README.md
 docker-compose.yml
 .git/
+server/bmltok-api
+tools/

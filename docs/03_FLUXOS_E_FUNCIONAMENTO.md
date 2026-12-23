@@ -159,6 +159,43 @@ Onde:
 2. O BFF executa incrementos atômicos no Firestore na coleção `product_stats`.
 3. A cada 5 minutos (`statsRefreshRate = 5 * time.Minute`), uma goroutine em segundo plano no Cloud Run lê `product_stats` e recalcula em lote todo o vetor `ucbScores` em memória RAM, sem gerar travamento de requisições.
 
+### 4.4. Motor v2: Vetor de Sessão, Ações do Usuário e Pesos
+
+No motor **v2** (`ranker_v2.go` e `user_profile.go`), cada interação do usuário atualiza imediatamente o seu perfil online em memória e no Firestore (`users/{uid}`):
+
+$$\mathbf{v}_{\text{sessão}}^{(t)} = \text{norm}\!\left(\lambda \cdot \mathbf{v}_{\text{sessão}}^{(t-1)} + w_{\text{ação}} \cdot \mathbf{e}_{\text{produto}}\right)$$
+
+Onde:
+- $\lambda = 0.90$ (`SessionDecayLambda`): decaimento exponencial por evento — interações recentes pesam mais que antigas.
+- **Meia-vida temporal**: `HalfLifeHours = 72.0` horas (decaimento de `CategoryScores` e `TokenScores` entre sessões).
+- Além do vetor $\mathbf{v}_{\text{sessão}}$, o mesmo peso $w_{\text{ação}}$ atualiza a afinidade pela categoria (`CategoryScores`, já refinada por subcategoria) e pelos termos limpos do título do produto (`TokenScores`).
+- **Blend Histórico vs. Sessão**: o peso do vetor histórico ($\beta_{\text{hist}}$) cai automaticamente conforme o usuário interage na sessão (até o piso de `0.20`), fazendo o feed reagir rápido ao interesse do momento.
+
+#### Ações Implementadas Hoje (`DefaultEventWeights` em `user_profile.go`)
+
+| Ação (`kind`) | Quando dispara | Peso ($w$) | Fórmula aplicada | Efeito adicional |
+| :--- | :--- | :---: | :--- | :--- |
+| `click_out` | Clique em **"Ver na Bemol"** / ir comprar | **`+3.00`** | $\lambda \mathbf{v} + w \mathbf{e}_p$ | Sinal mais forte de intenção de compra |
+| `bookmark` | Salvar produto nos favoritos | **`+2.20`** | $\lambda \mathbf{v} + w \mathbf{e}_p$ | Reforça categoria e tokens |
+| `share` | Compartilhar produto | **`+1.80`** | $\lambda \mathbf{v} + w \mathbf{e}_p$ | Reforça categoria e tokens |
+| `like` | Curtir produto / post | **`+1.50`** | $\lambda \mathbf{v} + w \mathbf{e}_p$ | Reforça categoria e tokens |
+| `comment` | Comentar no produto / post | **`+1.20`** | $\lambda \mathbf{v} + w \mathbf{e}_p$ | Reforça categoria e tokens |
+| `search_intent` | Busca textual (top-3 SKUs) ou clique em resultado | **`+1.20`** | $\lambda \mathbf{v} + w \mathbf{e}_p$ | Conecta Busca → Feed e atualiza a cauda do feed |
+| `scroll_back` | Rolar **para cima** para rever um card anterior | **`+1.00`** | $\lambda \mathbf{v} + w \mathbf{e}_p$ | Sinal implícito forte de interesse (1x por produto/sessão) |
+| `related_open` | Abrir **"Produtos Semelhantes"** de um card | **`+0.80`** | $\lambda \mathbf{v} + w \mathbf{e}_p$ | Sinal de exploração intencional na linha do produto |
+| `carousel_swipe` | Passar fotos extras do carrossel do produto | **`+0.60 / foto`** *(máx. 3 fotos = **`+1.80`**)* | $\lambda \mathbf{v} + w \mathbf{e}_p$ | Captura inspeção visual detalhada (fotos únicas) |
+| `dwell` | Tempo parado olhando o card | **`+0.15 / seg`** *(máx. 6s = **`+0.90`**)* | $\lambda \mathbf{v} + w \mathbf{e}_p$ | Captura interesse implícito sem clique |
+| `view` | Card exibido na tela (impressão) | **`+0.02`** | $\lambda \mathbf{v} + w \mathbf{e}_p$ | Incrementa `SeenCounts` (fadiga para não repetir) |
+| `skip` | Rolagem rápida (< 1,5s no card) | **`-0.80`** | $\lambda \mathbf{v} + w \mathbf{e}_p$ | Afasta o vetor da sessão daquele produto/categoria |
+| `unlike` | Descurtir produto / post | **`-1.50`** | $\lambda \mathbf{v} + w \mathbf{e}_p$ | Reverte o sinal do `like` |
+
+#### Evoluções Planejadas (Próxima Fase)
+
+| Melhoria | O que captura | Camada & Esforço |
+| :--- | :--- | :--- |
+| **Sazonalidade / Contexto (Manaus)** | Horário, dia da semana, dia de pagamento (início do mês → ticket maior) e datas comerciais | Regras agendadas no Merchandising (`starts_at`/`ends_at`) e `PriceStats` — **Médio** |
+| **Catálogo limpo + Embedding híbrido** | Filtrar ~30k SKUs ativos com subcategoria folha VTEX + combinar vetor de co-compra (64d) com vetor semântico (E5/CLIP) | Pipeline offline (`export.py` / Databricks) + 2º produto escalar no Bloco 1 — **Médio** |
+
 ---
 
 ## 5. Proxy do Catálogo VTEX e Enriquecimento de Preços

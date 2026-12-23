@@ -7,9 +7,8 @@ RUN apk --no-cache add ca-certificates
 WORKDIR /build
 COPY server/go.mod server/go.sum ./
 RUN go mod download
-COPY server/*.go ./
-COPY server/*.html ./
-RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /sysrec .
+COPY server/ ./
+RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /sysrec ./cmd/server
 
 FROM scratch
 
