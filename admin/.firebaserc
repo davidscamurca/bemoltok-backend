@@ -1,0 +1,14 @@
+{
+  "projects": {
+    "default": "bemoltok-dev"
+  },
+  "targets": {
+    "bemoltok-dev": {
+      "hosting": {
+        "admin": [
+          "bemoltok-admin-dev"
+        ]
+      }
+    }
+  }
+}
